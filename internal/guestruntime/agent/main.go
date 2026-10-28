@@ -149,6 +149,11 @@ func Run() {
 
 	fmt.Println("Guest agent starting...")
 
+	// Guest lifecycle records go to the console (already captured into
+	// <vm state dir>/logs/vm.log). The recorder is asynchronous and
+	// failure-isolated, so it can never delay or fail agent startup.
+	startAgentEventRecorder()
+
 	// Mount /proc inside new PID namespace (children need it)
 	ensureProcMounted()
 
@@ -217,8 +222,10 @@ func serveReady(listenFn func(uint32) (int, error), acceptFn func(int) (int, err
 		if err != nil {
 			continue
 		}
+		peer := emitVsockAccept(VsockPortReady, conn)
 		// Just accept and close - connection success means ready
 		syscall.Close(conn)
+		emitVsockClose(VsockPortReady, peer, nil)
 	}
 }
 
@@ -241,7 +248,11 @@ func serveExecWithListener(listener int, acceptFn func(int) (int, error), stop <
 			fmt.Fprintf(os.Stderr, "Accept error: %v\n", err)
 			continue
 		}
-		go handleExec(conn)
+		peer := emitVsockAccept(VsockPortExec, conn)
+		go func(fd int, peer vsockPeer) {
+			err := handleExec(fd)
+			emitVsockClose(VsockPortExec, peer, err)
+		}(conn, peer)
 	}
 }
 
@@ -330,13 +341,17 @@ func (w *vsockCancelWatch) Stop() {
 	<-w.exited
 }
 
-func handleExec(fd int) {
+// handleExec serves exec-service requests on one accepted connection until the
+// peer closes it or a read fails. It returns the terminating read error (nil
+// when the connection ended on a dispatcher-owned path) for the close record;
+// the error is informational and does not change the close behaviour.
+func handleExec(fd int) error {
 	for {
 		// Read message header (type + length)
 		header := make([]byte, 5)
 		if _, err := readFull(fd, header); err != nil {
 			syscall.Close(fd)
-			return
+			return err
 		}
 
 		msgType := header[0]
@@ -346,11 +361,11 @@ func handleExec(fd int) {
 		data := make([]byte, length)
 		if _, err := readFull(fd, data); err != nil {
 			syscall.Close(fd)
-			return
+			return err
 		}
 
 		if !serveExecMessage(fd, msgType, data) {
-			return
+			return nil
 		}
 	}
 }
@@ -482,6 +497,11 @@ func handleExecBatch(fd int, data []byte) {
 		return
 	}
 
+	session := startExecSession(MsgTypeExec, req.Command)
+	exitCode := 1
+	var sessionErr error
+	defer func() { session.finish(exitCode, sessionErr) }()
+
 	wipeBytes(data)
 
 	var stdout, stderr bytes.Buffer
@@ -499,6 +519,7 @@ func handleExecBatch(fd int, data []byte) {
 	wipeMap(req.Env)
 
 	if err := cmd.Start(); err != nil {
+		sessionErr = err
 		sendExecResponse(fd, &ExecResponse{ExitCode: 1, Error: err.Error()})
 		return
 	}
@@ -514,6 +535,7 @@ func handleExecBatch(fd int, data []byte) {
 	}
 
 	if err != nil {
+		sessionErr = err
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			resp.ExitCode = exitErr.ExitCode()
 		} else {
@@ -522,6 +544,7 @@ func handleExecBatch(fd int, data []byte) {
 		}
 	}
 
+	exitCode = resp.ExitCode
 	sendExecResponse(fd, resp)
 }
 
@@ -534,17 +557,24 @@ func handleExecStreamBatch(fd int, data []byte) {
 		return
 	}
 
+	session := startExecSession(MsgTypeExecStream, req.Command)
+	exitCode := 1
+	var sessionErr error
+	defer func() { session.finish(exitCode, sessionErr) }()
+
 	wipeBytes(data)
 
 	cmd := exec.Command("sh", "-c", req.Command)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		sessionErr = err
 		sendExecResponse(fd, &ExecResponse{Error: err.Error()})
 		return
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		sessionErr = err
 		sendExecResponse(fd, &ExecResponse{Error: err.Error()})
 		return
 	}
@@ -560,6 +590,7 @@ func handleExecStreamBatch(fd int, data []byte) {
 	wipeMap(req.Env)
 
 	if err := cmd.Start(); err != nil {
+		sessionErr = err
 		sendExecResponse(fd, &ExecResponse{ExitCode: 1, Error: err.Error()})
 		return
 	}
@@ -603,6 +634,7 @@ func handleExecStreamBatch(fd int, data []byte) {
 
 	resp := &ExecResponse{}
 	if cmdErr != nil {
+		sessionErr = cmdErr
 		if exitErr, ok := cmdErr.(*exec.ExitError); ok {
 			resp.ExitCode = exitErr.ExitCode()
 		} else {
@@ -611,6 +643,7 @@ func handleExecStreamBatch(fd int, data []byte) {
 		}
 	}
 
+	exitCode = resp.ExitCode
 	sendExecResponse(fd, resp)
 }
 
@@ -626,12 +659,18 @@ func handleExecPipe(fd int, data []byte) {
 		return
 	}
 
+	session := startExecSession(MsgTypeExecPipe, req.Command)
+	exitCode := 1
+	var sessionErr error
+	defer func() { session.finish(exitCode, sessionErr) }()
+
 	wipeBytes(data)
 
 	cmd := exec.Command("sh", "-c", req.Command)
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
+		sessionErr = err
 		sendMessage(fd, MsgTypeStderr, []byte(fmt.Sprintf("failed to create stdin pipe: %v\n", err)))
 		sendExitCode(fd, 1)
 		syscall.Close(fd)
@@ -639,6 +678,7 @@ func handleExecPipe(fd int, data []byte) {
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		sessionErr = err
 		sendMessage(fd, MsgTypeStderr, []byte(fmt.Sprintf("failed to create stdout pipe: %v\n", err)))
 		sendExitCode(fd, 1)
 		syscall.Close(fd)
@@ -646,6 +686,7 @@ func handleExecPipe(fd int, data []byte) {
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		sessionErr = err
 		sendMessage(fd, MsgTypeStderr, []byte(fmt.Sprintf("failed to create stderr pipe: %v\n", err)))
 		sendExitCode(fd, 1)
 		syscall.Close(fd)
@@ -662,6 +703,7 @@ func handleExecPipe(fd int, data []byte) {
 	wipeMap(req.Env)
 
 	if err := cmd.Start(); err != nil {
+		sessionErr = err
 		sendMessage(fd, MsgTypeStderr, []byte(fmt.Sprintf("failed to start command: %v\n", err)))
 		sendExitCode(fd, 1)
 		syscall.Close(fd)
@@ -754,7 +796,7 @@ func handleExecPipe(fd int, data []byte) {
 	cmd.Wait()
 	close(waitDone)
 
-	exitCode := 0
+	exitCode = 0
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
 	}
@@ -772,6 +814,11 @@ func handleExecTTY(fd int, data []byte) {
 		syscall.Close(fd)
 		return
 	}
+
+	session := startExecSession(MsgTypeExecTTY, req.Command)
+	exitCode := 1
+	var sessionErr error
+	defer func() { session.finish(exitCode, sessionErr) }()
 
 	// Wipe the raw request data from memory
 	wipeBytes(data)
@@ -794,6 +841,7 @@ func handleExecTTY(fd int, data []byte) {
 	// Start command with PTY
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
+		sessionErr = err
 		sendExitCode(fd, 1)
 		syscall.Close(fd)
 		return
@@ -860,7 +908,7 @@ func handleExecTTY(fd int, data []byte) {
 
 	<-done
 
-	exitCode := 0
+	exitCode = 0
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
 	}
@@ -892,9 +940,15 @@ func sendMessage(fd int, msgType uint8, data []byte) {
 	header := make([]byte, 5)
 	header[0] = msgType
 	binary.BigEndian.PutUint32(header[1:], uint32(len(data)))
-	syscall.Write(fd, header)
+	// Write errors are deliberately ignored (the protocol semantics must not
+	// change); they are counted so a lost stream is visible in the records.
+	if _, err := syscall.Write(fd, header); err != nil {
+		countRelayWriteError()
+	}
 	if len(data) > 0 {
-		syscall.Write(fd, data)
+		if _, err := syscall.Write(fd, data); err != nil {
+			countRelayWriteError()
+		}
 	}
 }
 

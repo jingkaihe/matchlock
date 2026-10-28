@@ -286,6 +286,19 @@ func TestBuilderMounts(t *testing.T) {
 	assert.Equal(t, "/host/workspace", m.HostPath)
 }
 
+func TestBuilderExactDestinations(t *testing.T) {
+	opts := New("alpine:latest").
+		WithExactDestinations().
+		MountHostDir("/opt/project", "/host/project").
+		Options()
+
+	assert.True(t, opts.ExactDestinations)
+	assert.Empty(t, opts.Workspace, "exact destinations do not require a workspace")
+	require.Len(t, opts.Mounts, 1)
+	assert.Equal(t, api.MountTypeHostFS, opts.Mounts["/opt/project"].Type)
+	assert.False(t, New("alpine:latest").Options().ExactDestinations, "exact destinations must default to off")
+}
+
 func TestBuilderFullChain(t *testing.T) {
 	opts := New("python:3.12-alpine").
 		WithCPUs(2).

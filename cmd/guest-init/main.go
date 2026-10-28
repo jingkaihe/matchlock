@@ -24,6 +24,7 @@ import (
 	"github.com/jingkaihe/matchlock/internal/errx"
 	guestagent "github.com/jingkaihe/matchlock/internal/guestruntime/agent"
 	guestfused "github.com/jingkaihe/matchlock/internal/guestruntime/fused"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"golang.org/x/sys/unix"
 )
 
@@ -93,6 +94,10 @@ type bootConfig struct {
 	Overlay     overlayBootConfig
 	SwapDevice  string
 	Privileged  bool
+	// LogPaths is the normalized path redaction mode announced by the host on
+	// the kernel command line. It is empty when the host did not configure one,
+	// which keeps the guest default (prefix) in place.
+	LogPaths string
 	// IPv6 is the guest side of the per-VM IPv6 link announced by the host, or
 	// nil when the boot has no IPv6 link (see activeIPv6Link).
 	IPv6 *ipv6Link
@@ -134,6 +139,7 @@ func runInit() {
 	if err != nil {
 		fatal(err)
 	}
+	exportLogPaths(cfg.LogPaths)
 	if cfg.Overlay.Enabled {
 		if err := setupOverlayRoot(cfg.Overlay); err != nil {
 			fatal(err)
@@ -324,6 +330,12 @@ func parseBootConfig(cmdlinePath string) (*bootConfig, error) {
 		case strings.HasPrefix(field, "matchlock.privileged="):
 			v := strings.TrimPrefix(field, "matchlock.privileged=")
 			cfg.Privileged = v == "1" || strings.EqualFold(v, "true")
+
+		case strings.HasPrefix(field, observe.LogPathsKernelArg):
+			// The guest must never fail a boot on a bad redaction mode, so an
+			// invalid value selects the default (prefix) instead.
+			v := strings.TrimPrefix(field, observe.LogPathsKernelArg)
+			cfg.LogPaths = string(observe.ParsePathModeLenient(v))
 
 		case strings.HasPrefix(field, "matchlock.swap="):
 			dev := strings.TrimSpace(strings.TrimPrefix(field, "matchlock.swap="))
@@ -951,6 +963,20 @@ func chownDiskMountRoot(d diskMount) error {
 		return errx.With(ErrMountExtraDisk, " chown %s: %w", d.Path, err)
 	}
 	return nil
+}
+
+// exportLogPaths publishes the host-configured path redaction mode to the
+// processes guest-init starts: guest-fused inherits this environment, and the
+// guest-agent is exec'd with os.Environ() later in the boot. Exporting it as an
+// environment variable (rather than a new protocol field) keeps the guest
+// runtimes reading exactly the same parser as the host.
+func exportLogPaths(mode string) {
+	if mode == "" {
+		return
+	}
+	if err := os.Setenv(observe.LogPathsEnvVar, mode); err != nil {
+		warnf("set %s: %v", observe.LogPathsEnvVar, err)
+	}
 }
 
 func startGuestFused(path string, mountpoint ...string) error {

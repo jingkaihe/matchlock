@@ -29,7 +29,32 @@ func (p *ReadonlyProvider) withCaller(uid, gid int) Provider {
 	return &clone
 }
 
-func (p *ReadonlyProvider) Readonly() bool                          { return true }
+func (p *ReadonlyProvider) Readonly() bool { return true }
+
+// MountPaths forwards the wrapped provider's configured guest mount paths so
+// diagnostic mount enumeration still sees the mount table through the
+// read-only wrapper.
+func (p *ReadonlyProvider) MountPaths() []string {
+	if p == nil {
+		return nil
+	}
+	if lister, ok := p.inner.(interface{ MountPaths() []string }); ok {
+		return lister.MountPaths()
+	}
+	return nil
+}
+
+// MountPathForPath forwards the wrapped provider's mount attribution lookup, so
+// a session on a read-only mount can still be attributed to its guest path.
+func (p *ReadonlyProvider) MountPathForPath(path string) string {
+	if p == nil {
+		return ""
+	}
+	if lookup, ok := p.inner.(mountPathLookup); ok {
+		return lookup.MountPathForPath(path)
+	}
+	return ""
+}
 func (p *ReadonlyProvider) Stat(path string) (FileInfo, error)      { return p.inner.Stat(path) }
 func (p *ReadonlyProvider) ReadDir(path string) ([]DirEntry, error) { return p.inner.ReadDir(path) }
 

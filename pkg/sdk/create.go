@@ -95,13 +95,16 @@ func (c *Client) Create(opts CreateOptions) (string, error) {
 		params["network"] = network
 	}
 
-	if len(opts.Mounts) > 0 || opts.Workspace != "" || wireVFS != nil {
+	if len(opts.Mounts) > 0 || opts.Workspace != "" || opts.ExactDestinations || wireVFS != nil {
 		vfs := make(map[string]interface{})
 		if len(opts.Mounts) > 0 {
 			vfs["mounts"] = opts.Mounts
 		}
 		if opts.Workspace != "" {
 			vfs["workspace"] = opts.Workspace
+		}
+		if opts.ExactDestinations {
+			vfs["exact_destinations"] = true
 		}
 		if wireVFS != nil {
 			vfs["interception"] = wireVFS

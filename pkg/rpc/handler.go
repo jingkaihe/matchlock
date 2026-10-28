@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/image"
 	"github.com/jingkaihe/matchlock/pkg/sandbox"
@@ -145,6 +146,10 @@ type Handler struct {
 	// execRelay serves `matchlock exec` for the current VM. It is nil for VMs
 	// whose backend does not implement execRelayVM and is guarded by vmMu.
 	execRelay *sandbox.ExecRelay
+	// dumpSink is the host event sink of the most recently created VM, used by
+	// the additive SIGUSR1 session dump when no VM is currently attached. It is
+	// written by cacheSessionDumpSink and read by sessionDumpFallbackSink.
+	dumpSink atomic.Pointer[observe.Sink]
 }
 
 // HandlerOption configures a Handler.
@@ -192,6 +197,12 @@ func (h *Handler) Run(ctx context.Context) error {
 	}()
 
 	go h.eventLoop(runCtx)
+
+	// Additive diagnostic surface: SIGUSR1 dumps the live host VFS sessions.
+	// It uses its own channel, so the SIGINT/SIGTERM handling elsewhere is
+	// unchanged, and it is detached (and awaited) when Run returns.
+	stopSessionDump := h.startSessionDumpSignal(runCtx, os.Stderr)
+	defer stopSessionDump()
 
 	scanner := bufio.NewScanner(h.stdin)
 	scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
@@ -331,6 +342,10 @@ func (h *Handler) handleRequest(ctx context.Context, req *Request) *Response {
 		return h.handleAllowListDelete(ctx, req)
 	case "port_forward":
 		return h.handlePortForward(ctx, req)
+	case "vfs_stats":
+		return h.handleVFSStats(req)
+	case "vfs_drop_session":
+		return h.handleVFSDropSession(req)
 	case "close":
 		return h.handleClose(ctx, req)
 	default:
@@ -466,6 +481,10 @@ func (h *Handler) handleCreate(ctx context.Context, req *Request) *Response {
 	h.vm = vm
 	h.lastVMID = vm.ID()
 	h.vmMu.Unlock()
+
+	// Remember the host event sink so a SIGUSR1 dump still records into this
+	// VM's timeline after it is closed.
+	h.cacheSessionDumpSink(vm)
 
 	// Stop the replaced VM's relay outside the lock; its VM record is left to
 	// the caller (the pre-existing create-replacement behaviour).

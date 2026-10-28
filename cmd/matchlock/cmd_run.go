@@ -416,6 +416,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 	sandboxOpts := &sandbox.Options{
 		RootfsPaths:   buildResult.LowerPaths,
 		RootfsFSTypes: buildResult.LowerFSTypes,
+		LogPaths:      currentLogPathMode(),
+		LogLevel:      currentLogLevel(),
 	}
 
 	var vfsConfig *api.VFSConfig

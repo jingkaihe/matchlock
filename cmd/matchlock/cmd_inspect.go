@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -16,6 +15,13 @@ type inspectOutput struct {
 	History   []lifecycle.Record `json:"history"`
 }
 
+// inspectOutputWithProbe adds the additive `probe` section. The embedded
+// inspectOutput keeps the existing document byte-identical without the flag.
+type inspectOutputWithProbe struct {
+	inspectOutput
+	Probe *inspectProbeOutput `json:"probe"`
+}
+
 var inspectCmd = &cobra.Command{
 	Use:     "inspect <id>",
 	Aliases: []string{"stat"},
@@ -25,11 +31,14 @@ var inspectCmd = &cobra.Command{
 }
 
 func init() {
+	inspectCmd.Flags().Bool("probe-mounts", false,
+		"Probe the host VFS side and guest session state of every configured mount (read-only)")
 	rootCmd.AddCommand(inspectCmd)
 }
 
 func runInspect(cmd *cobra.Command, args []string) error {
 	vmID := args[0]
+	probeMounts, _ := cmd.Flags().GetBool("probe-mounts")
 
 	mgr := state.NewManager()
 	vmState, err := mgr.Get(vmID)
@@ -52,9 +61,19 @@ func runInspect(cmd *cobra.Command, args []string) error {
 		Lifecycle: *rec,
 		History:   history,
 	}
-	data, err := json.MarshalIndent(out, "", "  ")
+
+	var probe *inspectProbeOutput
+	if probeMounts {
+		report := buildInspectProbe(cmd.Context(), mgr, vmState, rec, currentLogPathMode(), defaultInspectProbeOptions())
+		probe = &report
+	}
+
+	data, err := renderInspectOutput(out, probe)
 	if err != nil {
 		return err
+	}
+	if probe != nil {
+		writeInspectProbeSummary(cmd.ErrOrStderr(), *probe)
 	}
 	fmt.Println(string(data))
 	return nil

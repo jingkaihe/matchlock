@@ -31,9 +31,17 @@ func init() {
 
 	rootCmd.PersistentFlags().String("log-level", logger.DefaultLevel, "Log level (debug, info, warn, error)")
 	viper.BindPFlag("log-level", rootCmd.PersistentFlags().Lookup("log-level"))
+	// --log-paths is validated and resolved by configureRootLogging; the flag
+	// default keeps the existing prefix redaction policy.
+	_ = registerLogPathsFlag(rootCmd.PersistentFlags(), viper.GetViper())
 }
 
 func configureRootLogging(cmd *cobra.Command, args []string) error {
+	// Validate the redaction mode before anything logs. An invalid value must
+	// fail fast rather than silently changing what paths land in event records.
+	if _, err := resolveLogPathMode(); err != nil {
+		return err
+	}
 	return logger.Configure(os.Stderr, viper.GetString("log-level"))
 }
 

@@ -44,6 +44,19 @@ func (p *interceptProvider) withCaller(uid, gid int) Provider {
 	return &clone
 }
 
+// MountPathForPath forwards the wrapped provider's mount attribution lookup.
+// Without this forward a session on an intercepted mount could never be
+// attributed to its guest path.
+func (p *interceptProvider) MountPathForPath(path string) string {
+	if p == nil {
+		return ""
+	}
+	if lookup, ok := p.inner.(mountPathLookup); ok {
+		return lookup.MountPathForPath(path)
+	}
+	return ""
+}
+
 func (p *interceptProvider) baseRequest(op HookOp, path string) HookRequest {
 	return HookRequest{
 		Op:   op,
@@ -55,6 +68,19 @@ func (p *interceptProvider) baseRequest(op HookOp, path string) HookRequest {
 
 func (p *interceptProvider) Readonly() bool {
 	return p.inner.Readonly()
+}
+
+// MountPaths forwards the wrapped provider's configured guest mount paths so
+// diagnostic mount enumeration (the mount probe and the persisted host status
+// file) still sees the mount table through the interception wrapper.
+func (p *interceptProvider) MountPaths() []string {
+	if p == nil {
+		return nil
+	}
+	if lister, ok := p.inner.(interface{ MountPaths() []string }); ok {
+		return lister.MountPaths()
+	}
+	return nil
 }
 
 func (p *interceptProvider) Stat(path string) (FileInfo, error) {

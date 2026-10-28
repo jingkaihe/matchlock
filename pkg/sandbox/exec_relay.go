@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/vm"
 )
@@ -81,10 +82,23 @@ type ExecRelay struct {
 	listener net.Listener
 	mu       sync.Mutex
 	stopped  bool
+
+	// sink, pathMode and vmID are optional instrumentation. A nil sink makes
+	// every lifecycle record a no-op, so relay behaviour is unchanged.
+	sink     *observe.Sink
+	pathMode observe.PathMode
+	vmID     string
 }
 
 func NewExecRelay(sb *Sandbox) *ExecRelay {
 	return &ExecRelay{sb: sb}
+}
+
+// NewExecRelayWithEventSink builds an exec relay that records connection
+// lifecycle events to sink. It is additive: NewExecRelay keeps its signature and
+// a nil sink disables recording entirely.
+func NewExecRelayWithEventSink(sb *Sandbox, sink *observe.Sink, mode observe.PathMode, vmID string) *ExecRelay {
+	return &ExecRelay{sb: sb, sink: sink, pathMode: mode, vmID: vmID}
 }
 
 // StartExecRelay builds an exec relay for the sandbox and starts listening on
@@ -97,7 +111,7 @@ func NewExecRelay(sb *Sandbox) *ExecRelay {
 // creating the socket's parent directory (the sandbox state directory already
 // exists by the time the VM is running).
 func (s *Sandbox) StartExecRelay(socketPath string) (*ExecRelay, error) {
-	relay := NewExecRelay(s)
+	relay := NewExecRelayWithEventSink(s, s.eventSink, s.logPaths, s.id)
 	if err := relay.Start(socketPath); err != nil {
 		return nil, err
 	}
@@ -145,6 +159,10 @@ func (r *ExecRelay) handleConn(conn net.Conn) {
 
 	msgType, data, err := readRelayMsg(conn)
 	if err != nil {
+		// No handler ran, so record the whole (empty) session here: a client
+		// that never sent a complete header is otherwise invisible.
+		session := r.newRelaySession(conn, "")
+		session.finish(observe.ReasonReadHeader, err)
 		return
 	}
 
@@ -161,10 +179,16 @@ func (r *ExecRelay) handleConn(conn net.Conn) {
 		r.handleAllowListAdd(conn, data)
 	case relayMsgAllowListDelete:
 		r.handleAllowListDelete(conn, data)
+	default:
+		session := r.newRelaySession(conn, relayMethodName(msgType))
+		session.finish(observe.ReasonUnknown, nil)
 	}
 }
 
 func (r *ExecRelay) handleExec(conn net.Conn, data []byte) {
+	session := r.newRelaySession(conn, "exec")
+	defer session.finish(observe.ReasonCompleted, nil)
+
 	var req relayExecRequest
 	if err := json.Unmarshal(data, &req); err != nil {
 		sendRelayResult(conn, &relayExecResult{ExitCode: 1, Error: err.Error()})
@@ -185,7 +209,8 @@ func (r *ExecRelay) handleExec(conn net.Conn, data []byte) {
 	defer cancel()
 	go func() {
 		buf := make([]byte, 1)
-		conn.Read(buf) // blocks until EOF
+		_, readErr := conn.Read(buf) // blocks until EOF
+		session.clientDisconnect(readErr)
 		cancel()
 	}()
 
@@ -203,6 +228,9 @@ func (r *ExecRelay) handleExec(conn net.Conn, data []byte) {
 }
 
 func (r *ExecRelay) handleExecInteractive(conn net.Conn, data []byte) {
+	session := r.newRelaySession(conn, "exec_interactive")
+	defer session.finish(observe.ReasonCompleted, nil)
+
 	var req relayExecInteractiveRequest
 	if err := json.Unmarshal(data, &req); err != nil {
 		sendRelayMsg(conn, relayMsgExit, []byte{0, 0, 0, 1})
@@ -235,6 +263,7 @@ func (r *ExecRelay) handleExecInteractive(conn net.Conn, data []byte) {
 		for {
 			msgType, data, err := readRelayMsg(conn)
 			if err != nil {
+				session.clientDisconnect(err)
 				return
 			}
 			switch msgType {
@@ -268,6 +297,9 @@ func (r *ExecRelay) handleExecInteractive(conn net.Conn, data []byte) {
 }
 
 func (r *ExecRelay) handleExecPipe(conn net.Conn, data []byte) {
+	session := r.newRelaySession(conn, "exec_pipe")
+	defer session.finish(observe.ReasonCompleted, nil)
+
 	var req relayExecRequest
 	if err := json.Unmarshal(data, &req); err != nil {
 		exitData := make([]byte, 4)
@@ -300,6 +332,7 @@ func (r *ExecRelay) handleExecPipe(conn net.Conn, data []byte) {
 		for {
 			msgType, msgData, err := readRelayMsg(conn)
 			if err != nil {
+				session.clientDisconnect(err)
 				cancel()
 				return
 			}
@@ -327,6 +360,9 @@ func (r *ExecRelay) handleExecPipe(conn net.Conn, data []byte) {
 }
 
 func (r *ExecRelay) handlePortForward(conn net.Conn, data []byte) {
+	session := r.newRelaySession(conn, "port_forward")
+	defer session.finish(observe.ReasonCompleted, nil)
+
 	var req relayPortForwardRequest
 	if err := json.Unmarshal(data, &req); err != nil {
 		_ = sendRelayMsg(conn, relayMsgStderr, []byte(err.Error()))
@@ -346,6 +382,7 @@ func (r *ExecRelay) handlePortForward(conn net.Conn, data []byte) {
 		for {
 			msgType, msgData, err := readRelayMsg(conn)
 			if err != nil {
+				session.clientDisconnect(err)
 				_ = guestConn.Close()
 				return
 			}
@@ -393,6 +430,13 @@ func (r *ExecRelay) handleAllowListDelete(conn net.Conn, data []byte) {
 }
 
 func (r *ExecRelay) handleAllowListMutation(conn net.Conn, data []byte, add bool) {
+	method := "allow_list_add"
+	if !add {
+		method = "allow_list_delete"
+	}
+	session := r.newRelaySession(conn, method)
+	defer session.finish(observe.ReasonCompleted, nil)
+
 	var req relayAllowListRequest
 	if err := json.Unmarshal(data, &req); err != nil {
 		sendRelayAllowListResult(conn, &relayAllowListResult{Error: err.Error()})

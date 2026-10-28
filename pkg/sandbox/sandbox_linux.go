@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/lifecycle"
 	sandboxnet "github.com/jingkaihe/matchlock/pkg/net"
@@ -31,18 +34,28 @@ type FirewallRules interface {
 
 // Sandbox represents a running sandbox VM with all associated resources.
 type Sandbox struct {
-	id               string
-	config           *api.Config
-	machine          vm.Machine
-	proxy            *sandboxnet.TransparentProxy
-	dnsForwarder     *sandboxnet.DNSForwarder
-	fwRules          FirewallRules
-	natRules         *sandboxnet.NFTablesNAT
-	policy           *policy.Engine
-	vfsRoot          vfs.Provider
-	vfsHooks         *vfs.HookEngine
-	vfsServer        *vfs.VFSServer
-	vfsStopFunc      func()
+	id           string
+	config       *api.Config
+	machine      vm.Machine
+	proxy        *sandboxnet.TransparentProxy
+	dnsForwarder *sandboxnet.DNSForwarder
+	fwRules      FirewallRules
+	natRules     *sandboxnet.NFTablesNAT
+	policy       *policy.Engine
+	vfsRoot      vfs.Provider
+	vfsHooks     *vfs.HookEngine
+	vfsServer    *vfs.VFSServer
+	vfsStopFunc  func()
+	// vfsListener is the redacted listener kind/address description recorded in
+	// the persisted host VFS status document.
+	vfsListener string
+	// vfsProbe is the single-flight background host-side probe triggered by VFS
+	// session transitions (see vfs_host_status.go).
+	vfsProbe  vfsHostProbeState
+	eventSink *observe.Sink
+	// logPaths is the redaction mode for path-bearing event records. It is
+	// carried on the sandbox so the exec relay can reuse it.
+	logPaths         observe.PathMode
 	events           chan api.Event
 	stateMgr         *state.Manager
 	tapName          string
@@ -65,6 +78,12 @@ type Options struct {
 	RootfsPaths []string
 	// RootfsFSTypes optionally declares filesystem type per lower image.
 	RootfsFSTypes []string
+	// LogPaths selects how paths appear in structured event records and is
+	// announced to the guest; the zero value keeps the prefix default.
+	LogPaths observe.PathMode
+	// LogLevel gates the host structured event sink. The zero value is info;
+	// observe.LevelOff disables recording.
+	LogLevel slog.Level
 }
 
 // interceptionWiring is the per-VM addressing the sandbox hands to every
@@ -310,7 +329,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	}
 	_ = lifecycleStore.SetResource(func(r *lifecycle.Resources) {
 		r.RootfsPath = upperRootfsPath
-		r.VsockPath = stateMgr.Dir(id) + "/vsock.sock"
+		r.VsockPath = filepath.Join(stateMgr.Dir(id), VFSVsockSocketName)
 	})
 
 	if config.Resources == nil {
@@ -432,11 +451,12 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		SocketPath:          stateMgr.SocketPath(id) + ".sock",
 		LogPath:             stateMgr.LogPath(id),
 		VsockCID:            3,
-		VsockPath:           stateMgr.Dir(id) + "/vsock.sock",
+		VsockPath:           filepath.Join(stateMgr.Dir(id), VFSVsockSocketName),
 		Workspace:           workspace,
 		ExactMounts:         exactFUSEMountpoints(config),
 		Privileged:          config.Privileged,
 		ExtraDisks:          extraDisks,
+		LogPaths:            opts.LogPaths,
 		DNSServers:          config.Network.GetDNSServers(),
 		Hostname:            hostname,
 		AddHosts:            config.Network.AddHosts,
@@ -574,6 +594,10 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	var vfsHooks *vfs.HookEngine
 	var vfsServer *vfs.VFSServer
 	var vfsStopFunc func()
+	// vfsListenerDescription is filled inside the vfsEnabled block and read
+	// when the Sandbox is constructed below, so it must be declared here.
+	var vfsListenerDescription string
+	var eventSink *observe.Sink
 	if vfsEnabled {
 		// Create VFS providers
 		vfsProviders, err := buildVFSProviders(config)
@@ -592,6 +616,12 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		// Create VFS server for guest FUSE daemon connections
 		vfsServer = vfs.NewVFSServer(vfsRoot)
 
+		// Attach the structured event sink before the listener starts so no
+		// accept or session record can be missed. NewSink never fails; a
+		// broken write target is counted in the sink and never returned here.
+		eventSink = newVFSHostEventSink(stateMgr.Dir(id), opts.LogLevel)
+		attachVFSHostEventSink(vfsServer, vfsHooks, eventSink, opts.LogPaths, id)
+
 		// Start the VFS server. Firecracker/Darwin expose port 5001 as a UDS
 		// (vmConfig.VsockPath_5001). The QEMU backend instead serves a per-sandbox
 		// AF_VSOCK listener: guest-fused dials the kernel-assigned port passed via
@@ -599,18 +629,25 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		if vfsListener, ok := machine.(interface{ VFSListener() (net.Listener, error) }); ok {
 			ln, lErr := vfsListener.VFSListener()
 			if lErr != nil {
+				_ = eventSink.Close()
 				cleanupVM()
 				return nil, errx.Wrap(ErrVFSServer, lErr)
 			}
+			vfsListenerDescription = describeVFSListener(ln, opts.LogPaths)
 			vfsStopFunc = vfsServer.ServeListenerBackground(ln)
 		} else {
 			vfsSocketPath := fmt.Sprintf("%s_%d", vmConfig.VsockPath, linux.VsockPortVFS)
+			vfsListenerDescription = describeVFSListenerAddr("unix", vfsSocketPath, opts.LogPaths)
 			vfsStopFunc, err = vfsServer.ServeUDSBackground(vfsSocketPath)
 			if err != nil {
+				_ = eventSink.Close()
 				cleanupVM()
 				return nil, errx.Wrap(ErrVFSServer, err)
 			}
 		}
+
+		emitVFSStartupEvents(eventSink, id, describeVFSMounts(config, opts.LogPaths),
+			vfsListenerDescription, readResourceSnapshot())
 	}
 
 	sb = &Sandbox{
@@ -626,6 +663,9 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		vfsHooks:         vfsHooks,
 		vfsServer:        vfsServer,
 		vfsStopFunc:      vfsStopFunc,
+		vfsListener:      vfsListenerDescription,
+		eventSink:        eventSink,
+		logPaths:         opts.LogPaths,
 		events:           events,
 		stateMgr:         stateMgr,
 		tapName:          tapName,
@@ -643,6 +683,13 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		_ = sb.Close(ctx)
 		return nil, errx.Wrap(ErrLifecycleUpdate, err)
 	}
+	// The host status document is written at startup and refreshed at every VFS
+	// session transition. Attaching the observer and writing the initial
+	// snapshot can never fail sandbox creation.
+	if sb.vfsServer != nil {
+		sb.vfsServer.SetSessionObserver(sb.onVFSSessionChange)
+	}
+	sb.onVFSSessionChange()
 	if err := lifecycleStore.SetLastError(nil); err != nil {
 		_ = sb.Close(ctx)
 		return nil, errx.Wrap(ErrLifecycleUpdate, err)
@@ -803,11 +850,18 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		}
 	}
 
+	s.vfsProbe.stop()
 	if s.vfsStopFunc != nil {
 		s.vfsStopFunc()
 		markCleanup("vfs_stop", nil)
 	} else {
 		markCleanup("vfs_stop", nil)
+	}
+	if s.eventSink != nil {
+		_ = s.eventSink.Close()
+		markCleanup("vfs_events", nil)
+	} else {
+		markCleanup("vfs_events", nil)
 	}
 	if s.vfsRoot != nil {
 		if err := vfs.CloseProvider(s.vfsRoot); err != nil {

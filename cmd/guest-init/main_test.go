@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/jingkaihe/matchlock/internal/observe"
 )
 
 func TestParseBootConfig(t *testing.T) {
@@ -545,3 +547,43 @@ func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
 func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
 func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestParseBootConfigLogPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmdline string
+		want    string
+	}{
+		{name: "absent keeps the guest default", cmdline: "matchlock.dns=9.9.9.9", want: ""},
+		{name: "empty is the default", cmdline: "matchlock.dns=9.9.9.9 matchlock.log_paths=", want: string(observe.PathModePrefix)},
+		{name: "full", cmdline: "matchlock.dns=9.9.9.9 matchlock.log_paths=full", want: string(observe.PathModeFull)},
+		{name: "hash", cmdline: "matchlock.dns=9.9.9.9 matchlock.log_paths=hash", want: string(observe.PathModeHash)},
+		{name: "invalid falls back to prefix", cmdline: "matchlock.dns=9.9.9.9 matchlock.log_paths=bogus", want: string(observe.PathModePrefix)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cmdline := filepath.Join(dir, "cmdline")
+			require.NoError(t, os.WriteFile(cmdline, []byte(tt.cmdline), 0644))
+
+			cfg, err := parseBootConfig(cmdline)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.LogPaths)
+		})
+	}
+}
+
+func TestExportLogPaths(t *testing.T) {
+	t.Run("sets the documented environment variable", func(t *testing.T) {
+		t.Setenv(observe.LogPathsEnvVar, "")
+		exportLogPaths(string(observe.PathModeHash))
+		assert.Equal(t, string(observe.PathModeHash), os.Getenv(observe.LogPathsEnvVar))
+	})
+
+	t.Run("empty leaves the guest default untouched", func(t *testing.T) {
+		t.Setenv(observe.LogPathsEnvVar, "")
+		exportLogPaths("")
+		assert.Empty(t, os.Getenv(observe.LogPathsEnvVar))
+	})
+}

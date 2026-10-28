@@ -65,6 +65,21 @@ func CopyLogFile(ctx context.Context, path string, w io.Writer, follow bool) err
 	}
 }
 
+// CopyEventsFile writes the host structured event timeline to w and, when
+// follow is true, continues streaming appended records until ctx is cancelled.
+//
+// The event sink rotates the current file to a single ".1" generation, so the
+// rotated generation (when present) is emitted before the current one: that is
+// the only complete ordering available for a timeline that has rolled over.
+// A missing file is not an error, which keeps `matchlock log --source=events`
+// working for VMs that never emitted event records.
+func CopyEventsFile(ctx context.Context, path string, w io.Writer, follow bool) error {
+	if err := CopyLogFile(ctx, path+".1", w, false); err != nil {
+		return err
+	}
+	return CopyLogFile(ctx, path, w, follow)
+}
+
 func copyLogChunk(path string, offset int64, w io.Writer) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {

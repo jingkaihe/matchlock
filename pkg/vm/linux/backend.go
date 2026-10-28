@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/firecracker"
 	"github.com/jingkaihe/matchlock/pkg/vm"
@@ -509,6 +510,11 @@ func (m *LinuxMachine) generateFirecrackerConfig() []byte {
 			kernelArgs += " matchlock.privileged=1"
 		}
 		kernelArgs += fmt.Sprintf(" matchlock.cpus=%d", vcpus)
+		// Only a non-default redaction mode is announced, so an unconfigured
+		// command line stays byte-identical to before.
+		if logPathsArg := observe.KernelLogPathsArg(m.config.LogPaths); logPathsArg != "" {
+			kernelArgs += " " + logPathsArg
+		}
 		devLetter := 'b' // vda is rootfs
 		if m.config.OverlayEnabled {
 			lowerDevs := make([]string, 0, len(m.config.OverlayLowerPaths))

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 )
 
@@ -65,6 +66,10 @@ type VMConfig struct {
 	NoNetwork           bool                // Disable guest network interface entirely
 	PrebuiltRootfs      string              // Pre-prepared rootfs path (skips internal copy if set)
 	ExtraDisks          []DiskConfig        // Additional block devices to attach
+	// LogPaths is the path redaction mode announced to the guest through
+	// matchlock.log_paths=. The zero value (and prefix) emits no field, so an
+	// unconfigured command line is byte-identical to before.
+	LogPaths observe.PathMode
 }
 
 // ValidateSwapDisks rejects a VMConfig that requests a swap device while

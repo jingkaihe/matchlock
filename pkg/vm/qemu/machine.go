@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/vm"
 	"github.com/jingkaihe/matchlock/pkg/vsock"
@@ -292,6 +293,11 @@ func (m *Machine) bootArgs() string {
 		sb.WriteString(" matchlock.privileged=1")
 	}
 	sb.WriteString(fmt.Sprintf(" matchlock.cpus=%g", m.config.CPUs))
+	// Only a non-default redaction mode is announced, so an unconfigured
+	// command line stays byte-identical to before.
+	if logPathsArg := observe.KernelLogPathsArg(m.config.LogPaths); logPathsArg != "" {
+		sb.WriteString(" " + logPathsArg)
+	}
 
 	// Per-sandbox VFS vsock port: guest-init reads matchlock.vfs_port and passes
 	// it to guest-fused, which dials hostCID:port to reach this sandbox's VFS

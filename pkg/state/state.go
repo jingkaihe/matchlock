@@ -297,6 +297,13 @@ func (m *Manager) LogPath(id string) string {
 	return filepath.Join(m.baseDir, id, "logs", "vm.log")
 }
 
+// EventsPath returns the path of the host structured event timeline for a VM.
+// The sink may have rotated the current generation to EventsPath+".1"; readers
+// that want the complete timeline must read both files.
+func (m *Manager) EventsPath(id string) string {
+	return filepath.Join(m.baseDir, id, "logs", "events.jsonl")
+}
+
 func (m *Manager) SocketPath(id string) string {
 	return filepath.Join(m.baseDir, id, "socket")
 }

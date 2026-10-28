@@ -535,6 +535,8 @@ func runDockerfileBuild(cmd *cobra.Command, contextDir, dockerfile, tag string) 
 	sandboxOpts := &sandbox.Options{
 		RootfsPaths:   buildResult.LowerPaths,
 		RootfsFSTypes: buildResult.LowerFSTypes,
+		LogPaths:      currentLogPathMode(),
+		LogLevel:      currentLogLevel(),
 	}
 	sb, err := sandbox.New(ctx, config, sandboxOpts)
 	if err != nil {

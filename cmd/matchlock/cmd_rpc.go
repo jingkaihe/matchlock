@@ -56,6 +56,8 @@ func runRPC(cmd *cobra.Command, args []string) error {
 		return sandbox.New(ctx, config, &sandbox.Options{
 			RootfsPaths:   result.LowerPaths,
 			RootfsFSTypes: result.LowerFSTypes,
+			LogPaths:      currentLogPathMode(),
+			LogLevel:      currentLogLevel(),
 		})
 	}
 

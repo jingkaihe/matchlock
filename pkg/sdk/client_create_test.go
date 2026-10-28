@@ -287,6 +287,100 @@ func TestCreateSendsKernelRef(t *testing.T) {
 	assert.Equal(t, map[string]interface{}{"ref": "file:///tmp/vmlinux"}, capturedKernel)
 }
 
+func TestCreateSendsExactDestinations(t *testing.T) {
+	var capturedExact interface{}
+	var sawVFS bool
+
+	client, cleanup := newScriptedClient(t, func(req request) response {
+		switch req.Method {
+		case "create":
+			if req.Params != nil {
+				if params, ok := req.Params.(map[string]interface{}); ok {
+					if vfs, ok := params["vfs"].(map[string]interface{}); ok {
+						sawVFS = true
+						capturedExact = vfs["exact_destinations"]
+					}
+				}
+			}
+			return response{
+				JSONRPC: "2.0",
+				Result:  json.RawMessage(`{"id":"vm-exact"}`),
+				ID:      &req.ID,
+			}
+		default:
+			return response{
+				JSONRPC: "2.0",
+				Error: &rpcError{
+					Code:    ErrCodeMethodNotFound,
+					Message: "Method not found",
+				},
+				ID: &req.ID,
+			}
+		}
+	})
+	defer cleanup()
+
+	vmID, err := client.Create(CreateOptions{
+		Image:             "alpine:latest",
+		ExactDestinations: true,
+		Mounts: map[string]MountConfig{
+			"/opt/project": {Type: api.MountTypeHostFS, HostPath: "/host/project"},
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "vm-exact", vmID)
+	require.True(t, sawVFS, "create must send the vfs section for exact destinations")
+	assert.Equal(t, true, capturedExact, "exact_destinations must be on the wire")
+}
+
+func TestCreateOmitsExactDestinationsByDefault(t *testing.T) {
+	var sawVFS bool
+	var exact interface{}
+
+	client, cleanup := newScriptedClient(t, func(req request) response {
+		switch req.Method {
+		case "create":
+			if req.Params != nil {
+				if params, ok := req.Params.(map[string]interface{}); ok {
+					if vfs, ok := params["vfs"].(map[string]interface{}); ok {
+						sawVFS = true
+						exact = vfs["exact_destinations"]
+					}
+				}
+			}
+			return response{
+				JSONRPC: "2.0",
+				Result:  json.RawMessage(`{"id":"vm-legacy"}`),
+				ID:      &req.ID,
+			}
+		default:
+			return response{
+				JSONRPC: "2.0",
+				Error: &rpcError{
+					Code:    ErrCodeMethodNotFound,
+					Message: "Method not found",
+				},
+				ID: &req.ID,
+			}
+		}
+	})
+	defer cleanup()
+
+	vmID, err := client.Create(CreateOptions{
+		Image:     "alpine:latest",
+		Workspace: "/workspace",
+		Mounts: map[string]MountConfig{
+			"/workspace/data": {Type: api.MountTypeHostFS, HostPath: "/host/data"},
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "vm-legacy", vmID)
+	require.True(t, sawVFS)
+	assert.Nil(t, exact, "exact_destinations must stay off the wire by default")
+}
+
 func TestCreateSendsMountOwner(t *testing.T) {
 	var capturedMount map[string]interface{}
 

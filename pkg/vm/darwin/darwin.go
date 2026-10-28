@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/vm"
 )
@@ -85,6 +86,13 @@ func (b *DarwinBackend) buildKernelArgs(config *vm.VMConfig) string {
 		privilegedArg = " matchlock.privileged=1"
 	}
 
+	// The redaction mode is announced to the guest only when it differs from
+	// the default, so an unconfigured command line stays byte-identical.
+	logPathsArg := ""
+	if arg := observe.KernelLogPathsArg(config.LogPaths); arg != "" {
+		logPathsArg = " " + arg
+	}
+
 	diskArgs := ""
 	devLetter := 'b' // vda is rootfs
 	if config.OverlayEnabled {
@@ -129,8 +137,8 @@ func (b *DarwinBackend) buildKernelArgs(config *vm.VMConfig) string {
 
 	if config.NoNetwork {
 		return fmt.Sprintf(
-			"console=hvc0 root=/dev/vda rw init=/init reboot=k panic=1 ip=off hostname=%s%s%s matchlock.dns=%s matchlock.no_network=1%s%s matchlock.cpus=%g",
-			hostname, workspaceArg, exactArg, vm.KernelDNSParam(config.DNSServers), privilegedArg, diskArgs+addHostArgs, config.CPUs,
+			"console=hvc0 root=/dev/vda rw init=/init reboot=k panic=1 ip=off hostname=%s%s%s matchlock.dns=%s matchlock.no_network=1%s%s matchlock.cpus=%g%s",
+			hostname, workspaceArg, exactArg, vm.KernelDNSParam(config.DNSServers), privilegedArg, diskArgs+addHostArgs, config.CPUs, logPathsArg,
 		)
 	}
 
@@ -148,14 +156,14 @@ func (b *DarwinBackend) buildKernelArgs(config *vm.VMConfig) string {
 		// vm.IPv6KernelArg), so an IPv4-only interception boot is
 		// byte-identical to before.
 		return fmt.Sprintf(
-			"console=hvc0 root=/dev/vda rw init=/init reboot=k panic=1 ip=%s::%s:255.255.255.0::eth0:off%s hostname=%s%s%s matchlock.dns=%s matchlock.mtu=%d%s%s%s%s matchlock.cpus=%g",
-			guestIP, gatewayIP, vm.KernelIPDNSSuffix(config.DNSServers), hostname, workspaceArg, exactArg, vm.KernelDNSParam(config.DNSServers), mtu, vm.IPv6KernelArg(config), privilegedArg, diskArgs, addHostArgs, config.CPUs,
+			"console=hvc0 root=/dev/vda rw init=/init reboot=k panic=1 ip=%s::%s:255.255.255.0::eth0:off%s hostname=%s%s%s matchlock.dns=%s matchlock.mtu=%d%s%s%s%s matchlock.cpus=%g%s",
+			guestIP, gatewayIP, vm.KernelIPDNSSuffix(config.DNSServers), hostname, workspaceArg, exactArg, vm.KernelDNSParam(config.DNSServers), mtu, vm.IPv6KernelArg(config), privilegedArg, diskArgs, addHostArgs, config.CPUs, logPathsArg,
 		)
 	}
 
 	return fmt.Sprintf(
-		"console=hvc0 root=/dev/vda rw init=/init reboot=k panic=1 ip=dhcp hostname=%s%s%s matchlock.dns=%s matchlock.mtu=%d%s%s%s matchlock.cpus=%g",
-		hostname, workspaceArg, exactArg, vm.KernelDNSParam(config.DNSServers), mtu, privilegedArg, diskArgs, addHostArgs, config.CPUs,
+		"console=hvc0 root=/dev/vda rw init=/init reboot=k panic=1 ip=dhcp hostname=%s%s%s matchlock.dns=%s matchlock.mtu=%d%s%s%s matchlock.cpus=%g%s",
+		hostname, workspaceArg, exactArg, vm.KernelDNSParam(config.DNSServers), mtu, privilegedArg, diskArgs, addHostArgs, config.CPUs, logPathsArg,
 	)
 }
 

@@ -57,8 +57,14 @@ type CreateOptions struct {
 	// Secrets defines secrets to inject (replaced in HTTP requests to allowed hosts)
 	Secrets []Secret
 	// Workspace is the mount point for VFS in the guest.
-	// This must be set when Mounts is non-empty.
+	// This must be set when Mounts is non-empty, unless ExactDestinations is
+	// enabled.
 	Workspace string
+	// ExactDestinations admits host mounts at arbitrary absolute guest paths
+	// instead of confining every mount beneath Workspace. Each destination gets
+	// its own guest FUSE daemon and therefore its own VFS session, which is how
+	// a lost session is confined to one mount.
+	ExactDestinations bool
 	// VFSInterception configures host-side VFS interception hooks/rules.
 	VFSInterception *VFSInterceptionConfig
 	// DNSServers overrides the default DNS servers (8.8.8.8, 8.8.4.4)

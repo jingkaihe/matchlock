@@ -2,12 +2,16 @@ package vfs
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
+
+	"github.com/jingkaihe/matchlock/internal/observe"
 )
 
 type HookOp string
@@ -188,6 +192,11 @@ type HookEngine struct {
 	closeWg sync.WaitGroup
 	tasksWg sync.WaitGroup
 	once    sync.Once
+
+	// eventSink receives hook_error records. A nil sink is a no-op, so an
+	// unconfigured hook engine behaves exactly as before.
+	eventSink atomic.Pointer[observe.Sink]
+	pathMode  atomic.Int32
 }
 
 // NewHookEngine constructs a hook engine from declarative rules.
@@ -214,6 +223,74 @@ func newHookEngine() *HookEngine {
 	go h.run()
 
 	return h
+}
+
+// SetEventSink attaches the structured event sink used for hook_error records.
+// Passing nil detaches it again. Emitting never influences hook decisions or
+// the error a blocked operation returns.
+func (h *HookEngine) SetEventSink(sink *observe.Sink) {
+	if h == nil {
+		return
+	}
+	h.eventSink.Store(sink)
+}
+
+// SetPathMode configures how hook paths are rendered in hook_error records.
+// The default is observe.PathModePrefix, so an unconfigured engine never emits
+// a full absolute path.
+func (h *HookEngine) SetPathMode(mode observe.PathMode) {
+	if h == nil {
+		return
+	}
+	switch mode {
+	case observe.PathModeFull:
+		h.pathMode.Store(pathModeFull)
+	case observe.PathModeHash:
+		h.pathMode.Store(pathModeHash)
+	default:
+		h.pathMode.Store(pathModePrefix)
+	}
+}
+
+func (h *HookEngine) currentPathMode() observe.PathMode {
+	if h == nil {
+		return observe.DefaultPathMode
+	}
+	switch h.pathMode.Load() {
+	case pathModeFull:
+		return observe.PathModeFull
+	case pathModeHash:
+		return observe.PathModeHash
+	default:
+		return observe.PathModePrefix
+	}
+}
+
+// recordHookError emits one hook_error record at warn level for a hook whose
+// callback failed or that observed a failed operation. It never blocks (the
+// sink enqueues), never returns an error and never changes the hook's
+// decision.
+func (h *HookEngine) recordHookError(hook Hook, phase HookPhase, req *HookRequest, dur time.Duration, err error) {
+	if h == nil || err == nil || req == nil {
+		return
+	}
+	sink := h.eventSink.Load()
+	if sink == nil || !sink.EnabledAt(slog.LevelWarn) {
+		return
+	}
+
+	event := observe.NewEvent(nil)
+	event.Side = observe.SideHost
+	event.Component = observe.ComponentVFS
+	event.Event = observe.EventHookError
+	event.Hook = hook.Name
+	event.Phase = string(phase)
+	event.Op = string(req.Op)
+	event.Path = observe.RedactPath(h.currentPathMode(), req.Path)
+	event.DurMS = float64(dur) / float64(time.Millisecond)
+	event.ErrKind = observe.ErrKind(err)
+	event.ErrOriginal = observe.DescribeError(err)
+	sink.Emit(event)
 }
 
 func (h *HookEngine) SetEventFunc(fn func(req HookRequest, result HookResult)) {
@@ -244,7 +321,9 @@ func (h *HookEngine) Before(req *HookRequest) error {
 		if !hookMatches(hook, req) {
 			continue
 		}
+		start := time.Now()
 		if err := hook.Before.Before(context.Background(), req); err != nil {
+			h.recordHookError(hook, HookPhaseBefore, req, time.Since(start), err)
 			return err
 		}
 	}
@@ -279,7 +358,11 @@ func (h *HookEngine) After(req HookRequest, result HookResult) {
 			continue
 		}
 
+		start := time.Now()
 		hook.After.After(context.Background(), req, result)
+		// After callbacks cannot return an error; the only failure they can
+		// report is the operation error they observed.
+		h.recordHookError(hook, HookPhaseAfter, &req, time.Since(start), result.Err)
 	}
 
 	h.emitEvent(req, result)
@@ -322,7 +405,9 @@ func (h *HookEngine) runTask(task hookTask) {
 		defer h.sideEffectActive.Store(false)
 	}
 
+	start := time.Now()
 	task.hook.After.After(context.Background(), task.req, task.result)
+	h.recordHookError(task.hook, HookPhaseAfter, &task.req, time.Since(start), task.result.Err)
 }
 
 func (h *HookEngine) emitEvent(req HookRequest, result HookResult) {

@@ -55,6 +55,41 @@ func (r *MountRouter) withCaller(uid, gid int) Provider {
 
 func (r *MountRouter) Readonly() bool { return false }
 
+// MountPaths returns the configured guest mount paths in configuration order.
+// It is the host-side mount enumeration used by diagnostic surfaces (for
+// example the mount probe and the persisted host status file). It never
+// changes which provider serves a request.
+func (r *MountRouter) MountPaths() []string {
+	if r == nil {
+		return nil
+	}
+	paths := make([]string, 0, len(r.mounts))
+	for _, m := range r.mounts {
+		paths = append(paths, m.path)
+	}
+	return paths
+}
+
+// MountPathForPath returns the configured guest mount path that contains path,
+// or "" when no configured mount matches. It is the host-side lookup the VFS
+// server uses to attribute a connection to a guest mount for diagnostics; it
+// never changes which provider serves a request.
+func (r *MountRouter) MountPathForPath(path string) string {
+	if r == nil || path == "" {
+		return ""
+	}
+	path = filepath.Clean(path)
+	for _, m := range r.mounts {
+		if path == m.path || strings.HasPrefix(path, m.path+"/") {
+			return m.path
+		}
+	}
+	return ""
+}
+
+// resolve maps a guest path to its provider and the provider-relative path.
+// The zero result with a non-nil error means no configured mount contains the
+// path.
 func (r *MountRouter) resolve(path string) (Provider, string, error) {
 	path = filepath.Clean(path)
 	for _, m := range r.mounts {

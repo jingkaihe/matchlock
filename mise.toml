@@ -156,7 +156,7 @@ run = "go mod tidy"
 
 [tasks.check]
 description = "Run all checks (Go + Python SDK)"
-depends = ["fmt", "vet", "lint", "test", "check:errx", "check:python-sdk"]
+depends = ["fmt", "vet", "lint", "test", "check:errx", "check:python-sdk", "check:linux"]
 
 # =============================================================================
 # Python SDK tasks
@@ -390,6 +390,10 @@ echo "Built: matchlock-darwin-arm64"
 [tasks."check:darwin"]
 description = "Prove the module's test surface cross-compiles for darwin/arm64 from the Linux host"
 run = "scripts/darwin-crosscompile-gate.sh"
+
+[tasks."check:linux"]
+description = "Prove the module builds and vets for linux/amd64 and linux/arm64"
+run = "scripts/linux-crosscompile-gate.sh"
 
 [tasks."cross-build:guest"]
 description = "Cross-compile guest binaries for all architectures"

@@ -67,4 +67,18 @@ var (
 	ErrAllowListHosts         = errors.New("invalid allow-list hosts")
 	ErrInteractiveUnsupported = errors.New("interactive exec unsupported")
 	ErrInvalidMountConfig     = errors.New("invalid mount config")
+
+	// Out-of-process VFS mount probe errors (inspect --probe-mounts). They are
+	// diagnostic: the probe reports the failure instead of returning it.
+	ErrVFSProbeDial     = errors.New("dial vfs probe socket")
+	ErrVFSProbeDeadline = errors.New("set vfs probe deadline")
+	ErrVFSProbeEncode   = errors.New("encode vfs probe request")
+	ErrVFSProbeWrite    = errors.New("write vfs probe request")
+	ErrVFSProbeRead     = errors.New("read vfs probe reply")
+	ErrVFSProbeDecode   = errors.New("decode vfs probe reply")
+	ErrVFSProbeResponse = errors.New("invalid vfs probe reply")
+
+	// Persisted host VFS status document errors.
+	ErrVFSHostStatusRead   = errors.New("read vfs host status document")
+	ErrVFSHostStatusDecode = errors.New("decode vfs host status document")
 )

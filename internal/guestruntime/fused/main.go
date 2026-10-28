@@ -5,6 +5,7 @@ package guestfused
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -103,6 +104,20 @@ type VFSDirEntry struct {
 type VFSClient struct {
 	fd int
 	mu sync.Mutex
+
+	// session is the guest-local vsock "cid:port" of this connection, resolved
+	// once after dial (see observability.go). It is the join key with the host
+	// VFS session records. Empty when the connection has no vsock identity.
+	session string
+
+	// stats holds the always-on request/error counters and the latched
+	// session-lost state used by fail. Its atomics are never copied.
+	stats vfsClientStats
+
+	// status is the optional guest-local status document recorder for this
+	// mount. It is written on mount completion and on the failure path; a nil
+	// recorder (unit tests, or a client not attached to a mount) is a no-op.
+	status *fusedStatusRecorder
 
 	// hardLinkOwners mirrors, for the guest path bookkeeping, go-fuse's
 	// bridge-wide stableAttrs coalescing: every hard-link alias that shares a
@@ -411,7 +426,7 @@ func NewVFSClient() (*VFSClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &VFSClient{fd: fd}, nil
+	return newVFSClient(fd), nil
 }
 
 // VsockPortVFSDefault is the well-known VFS vsock port used by Firecracker and
@@ -471,6 +486,11 @@ func (c *VFSClient) Close() error {
 }
 
 func (c *VFSClient) Request(req *VFSRequest) (*VFSResponse, error) {
+	// Count every request, successful or not: the total is what makes a burst
+	// of failures (and the requests-so-far value on a session_lost record)
+	// interpretable.
+	c.stats.requests.Add(1)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -692,7 +712,7 @@ func (n *VFSNode) OnForget() {
 func fsyncPath(ctx context.Context, client *VFSClient, path string) syscall.Errno {
 	resp, err := client.RequestCtx(ctx, &VFSRequest{Op: OpFsyncPath, Path: path})
 	if err != nil {
-		return syscall.EIO
+		return client.fail(OpFsyncPath, pathIno(path), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -717,7 +737,7 @@ func (n *VFSNode) Fsync(ctx context.Context, f fs.FileHandle, flags uint32) sysc
 func (r *VFSRoot) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpGetattr, Path: r.basePath})
 	if err != nil {
-		return syscall.EIO
+		return r.client.fail(OpGetattr, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -730,7 +750,7 @@ func (r *VFSRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 	path := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpLookup, Path: path})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, r.client.fail(OpLookup, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -759,7 +779,7 @@ func (r *VFSRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 	// which never returns 0). EIO here is an intentional fail-closed guard,
 	// not a regression: pre-fix code would have created a node for ino 0.
 	if child == nil {
-		return nil, syscall.EIO
+		return nil, r.client.fail(OpLookup, out.Attr.Ino, nil)
 	}
 	return child, 0
 }
@@ -767,7 +787,7 @@ func (r *VFSRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 func (r *VFSRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpReaddir, Path: r.basePath})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, r.client.fail(OpReaddir, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -792,7 +812,7 @@ func (r *VFSRoot) Mkdir(ctx context.Context, name string, mode uint32, out *fuse
 	path := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpMkdir, Path: path, Mode: mode})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, r.client.fail(OpMkdir, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -814,7 +834,7 @@ func (r *VFSRoot) Create(ctx context.Context, name string, flags uint32, mode ui
 	path := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpCreate, Path: path, Flags: flags, Mode: mode})
 	if err != nil {
-		return nil, nil, 0, syscall.EIO
+		return nil, nil, 0, r.client.fail(OpCreate, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return nil, nil, 0, syscall.Errno(-resp.Err)
@@ -837,7 +857,7 @@ func (r *VFSRoot) Unlink(ctx context.Context, name string) syscall.Errno {
 	path := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpUnlink, Path: path})
 	if err != nil {
-		return syscall.EIO
+		return r.client.fail(OpUnlink, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -858,7 +878,7 @@ func (r *VFSRoot) Rmdir(ctx context.Context, name string) syscall.Errno {
 	path := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpRmdir, Path: path})
 	if err != nil {
-		return syscall.EIO
+		return r.client.fail(OpRmdir, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -880,7 +900,7 @@ func (r *VFSRoot) Rename(ctx context.Context, name string, newParent fs.InodeEmb
 
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpRename, Path: oldPath, NewPath: newPath})
 	if err != nil {
-		return syscall.EIO
+		return r.client.fail(OpRename, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1009,7 +1029,7 @@ func (r *VFSRoot) Symlink(ctx context.Context, target, name string, out *fuse.En
 	path := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpSymlink, Path: path, Data: []byte(target)})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, r.client.fail(OpSymlink, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1030,7 +1050,7 @@ func (n *VFSNode) Symlink(ctx context.Context, target, name string, out *fuse.En
 	path := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpSymlink, Path: path, Data: []byte(target)})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpSymlink, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1050,7 +1070,7 @@ func (n *VFSNode) Symlink(ctx context.Context, target, name string, out *fuse.En
 func (n *VFSNode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpReadlink, Path: n.currentPath()})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpReadlink, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1066,7 +1086,7 @@ func (r *VFSRoot) Link(ctx context.Context, target fs.InodeEmbedder, name string
 	newPath := filepath.Join(r.basePath, name)
 	resp, err := r.client.RequestCtx(ctx, &VFSRequest{Op: OpLink, Path: targetPath, NewPath: newPath})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, r.client.fail(OpLink, inodeOf(r), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1107,7 +1127,7 @@ func (n *VFSNode) Link(ctx context.Context, target fs.InodeEmbedder, name string
 	newPath := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpLink, Path: targetPath, NewPath: newPath})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpLink, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1143,7 +1163,7 @@ func (n *VFSNode) Link(ctx context.Context, target fs.InodeEmbedder, name string
 func (n *VFSNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpGetattr, Path: n.currentPath()})
 	if err != nil {
-		return syscall.EIO
+		return n.client.fail(OpGetattr, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1158,7 +1178,7 @@ func (n *VFSNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAtt
 	if mode, ok := in.GetMode(); ok {
 		resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpSetattr, Path: cur, Mode: mode})
 		if err != nil {
-			return syscall.EIO
+			return n.client.fail(OpSetattr, inodeOf(n), err)
 		}
 		if resp.Err != 0 {
 			return syscall.Errno(-resp.Err)
@@ -1169,7 +1189,7 @@ func (n *VFSNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAtt
 	if sz, ok := in.GetSize(); ok {
 		resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpOpen, Path: cur, Flags: uint32(os.O_RDWR)})
 		if err != nil {
-			return syscall.EIO
+			return n.client.fail(OpOpen, inodeOf(n), err)
 		}
 		if resp.Err != 0 {
 			return syscall.Errno(-resp.Err)
@@ -1180,7 +1200,7 @@ func (n *VFSNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAtt
 			n.client.RequestCtx(ctx, &VFSRequest{Op: OpRelease, Handle: handle})
 			resp, err = n.client.RequestCtx(ctx, &VFSRequest{Op: OpCreate, Path: cur, Mode: 0644})
 			if err != nil {
-				return syscall.EIO
+				return n.client.fail(OpCreate, inodeOf(n), err)
 			}
 			if resp.Err != 0 {
 				return syscall.Errno(-resp.Err)
@@ -1198,7 +1218,7 @@ func (n *VFSNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 	path := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpLookup, Path: path})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpLookup, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1225,7 +1245,7 @@ func (n *VFSNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 	// lookupOrReuse cases; EIO is an intentional fail-closed guard (the old
 	// code created the node even for an effective ino of 0).
 	if child == nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpLookup, out.Attr.Ino, nil)
 	}
 	return child, 0
 }
@@ -1234,7 +1254,7 @@ func (n *VFSNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	cur := n.currentPath()
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpReaddir, Path: cur})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpReaddir, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1259,7 +1279,7 @@ func (n *VFSNode) Open(ctx context.Context, flags uint32) (fh fs.FileHandle, fus
 	cur := n.currentPath()
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpOpen, Path: cur, Flags: flags})
 	if err != nil {
-		return nil, 0, syscall.EIO
+		return nil, 0, n.client.fail(OpOpen, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, 0, syscall.Errno(-resp.Err)
@@ -1271,7 +1291,7 @@ func (n *VFSNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse
 	path := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpMkdir, Path: path, Mode: mode})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, n.client.fail(OpMkdir, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1293,7 +1313,7 @@ func (n *VFSNode) Create(ctx context.Context, name string, flags uint32, mode ui
 	path := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpCreate, Path: path, Flags: flags, Mode: mode})
 	if err != nil {
-		return nil, nil, 0, syscall.EIO
+		return nil, nil, 0, n.client.fail(OpCreate, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return nil, nil, 0, syscall.Errno(-resp.Err)
@@ -1316,7 +1336,7 @@ func (n *VFSNode) Unlink(ctx context.Context, name string) syscall.Errno {
 	path := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpUnlink, Path: path})
 	if err != nil {
-		return syscall.EIO
+		return n.client.fail(OpUnlink, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1340,7 +1360,7 @@ func (n *VFSNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 	path := filepath.Join(n.currentPath(), name)
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpRmdir, Path: path})
 	if err != nil {
-		return syscall.EIO
+		return n.client.fail(OpRmdir, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1362,7 +1382,7 @@ func (n *VFSNode) Rename(ctx context.Context, name string, newParent fs.InodeEmb
 
 	resp, err := n.client.RequestCtx(ctx, &VFSRequest{Op: OpRename, Path: oldPath, NewPath: newPath})
 	if err != nil {
-		return syscall.EIO
+		return n.client.fail(OpRename, inodeOf(n), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1395,7 +1415,7 @@ func (h *VFSFileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.
 		Size:   uint32(len(dest)),
 	})
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, h.client.fail(OpRead, pathIno(h.path), err)
 	}
 	if resp.Err != 0 {
 		return nil, syscall.Errno(-resp.Err)
@@ -1411,7 +1431,7 @@ func (h *VFSFileHandle) Write(ctx context.Context, data []byte, off int64) (uint
 		Data:   data,
 	})
 	if err != nil {
-		return 0, syscall.EIO
+		return 0, h.client.fail(OpWrite, pathIno(h.path), err)
 	}
 	if resp.Err != 0 {
 		return 0, syscall.Errno(-resp.Err)
@@ -1422,7 +1442,7 @@ func (h *VFSFileHandle) Write(ctx context.Context, data []byte, off int64) (uint
 func (h *VFSFileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	resp, err := h.client.RequestCtx(ctx, &VFSRequest{Op: OpFsync, Handle: h.handle})
 	if err != nil {
-		return syscall.EIO
+		return h.client.fail(OpFsync, pathIno(h.path), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1438,7 +1458,7 @@ func (h *VFSFileHandle) Release(ctx context.Context) syscall.Errno {
 func (h *VFSFileHandle) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
 	resp, err := h.client.RequestCtx(ctx, &VFSRequest{Op: OpGetattr, Path: h.path})
 	if err != nil {
-		return syscall.EIO
+		return h.client.fail(OpGetattr, pathIno(h.path), err)
 	}
 	if resp.Err != 0 {
 		return syscall.Errno(-resp.Err)
@@ -1594,42 +1614,57 @@ func getWorkspaceFromCmdline() string {
 }
 
 func Run() {
+	// Guest lifecycle records go to the console (captured by the host into
+	// <vm state dir>/logs/vm.log). The recorder is asynchronous and
+	// failure-isolated, so it can never delay or fail a filesystem operation.
+	sink := startFusedEventRecorder()
+	defer sink.Close()
+
 	// Get workspace from kernel cmdline.
 	mountpoint := getWorkspaceFromCmdline()
 	if len(os.Args) > 1 {
 		mountpoint = os.Args[1]
 	}
+	lifecycle := newFusedLifecycle(mountpoint)
 	if mountpoint == "" {
 		fmt.Fprintln(os.Stderr, "Missing workspace mountpoint")
+		lifecycle.fatal(errors.New("missing workspace mountpoint"))
 		os.Exit(1)
 	}
+
+	// Guest-local status document: written on mount completion and on the first
+	// session failure, outside the mount so it stays readable when the mount
+	// returns EIO. Write failures are logged once and otherwise ignored.
+	status := newFusedStatusRecorder(mountpoint)
 
 	fmt.Printf("Guest FUSE daemon (go-fuse) starting, mounting at %s...\n", mountpoint)
 
 	if err := os.MkdirAll(mountpoint, 0755); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to create mountpoint: %v\n", err)
+		lifecycle.fatal(err)
 		os.Exit(1)
 	}
 
-	// Connect to host VFS server with retries
-	var client *VFSClient
-	var err error
-	for i := 0; i < 30; i++ {
-		client, err = NewVFSClient()
-		if err == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	// Connect to host VFS server with retries. The loop records every failed
+	// attempt and the successful guest-local vsock identity, and otherwise
+	// behaves exactly as before (30 attempts, 100ms apart).
+	client, err := connectFusedVFS(lifecycle, fusedDialVFS, fusedConnectAttempts, fusedConnectRetryDelay)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to connect to VFS server: %v\n", err)
+		lifecycle.fatal(err)
 		os.Exit(1)
 	}
 	defer client.Close()
+	client.status = status
 	fmt.Println("Connected to VFS server")
 
 	// Create root node - basePath must match the VFS mount configuration on host
 	root := &VFSRoot{client: client, basePath: mountpoint}
+
+	// go-fuse's logger is teed to stderr unchanged, but the tee also captures
+	// the serve-loop exit reason (fatal read error or kernel unmount request)
+	// for the lifecycle trail.
+	lifecycle.serveLog = newFusedServeLog(os.Stderr)
 
 	// Mount with go-fuse using DirectMountStrict to avoid fusermount dependency
 	opts := &fs.Options{
@@ -1639,6 +1674,7 @@ func Run() {
 			Name:              "fuse.matchlock",
 			Debug:             os.Getenv("MATCHLOCK_FUSE_DEBUG") != "",
 			DirectMountStrict: true,
+			Logger:            lifecycle.serveLog.logger(),
 		},
 		AttrTimeout:  &[]time.Duration{time.Second}[0],
 		EntryTimeout: &[]time.Duration{time.Second}[0],
@@ -1647,10 +1683,18 @@ func Run() {
 	server, err := fs.Mount(mountpoint, root, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to mount: %v\n", err)
+		lifecycle.fatal(err)
 		os.Exit(1)
 	}
+	lifecycle.mounted()
+	status.mountSucceeded()
 
 	fmt.Printf("FUSE filesystem mounted at %s\n", mountpoint)
+
+	// Counters-only liveness signal (no per-op records). The interval is a
+	// helper/option so tests can shrink it; production emits rarely.
+	stopHeartbeat := lifecycle.startHeartbeat(fusedHeartbeatPeriodFn())
+	defer stopHeartbeat()
 
 	// Handle signals for graceful shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -1659,9 +1703,14 @@ func Run() {
 	go func() {
 		<-sigCh
 		fmt.Println("Shutting down...")
+		lifecycle.markUnmount()
 		server.Unmount()
 	}()
 
 	// Serve until unmounted
 	server.Wait()
+	stopHeartbeat()
+	waitErr, serveUnmount := lifecycle.serveLog.outcome()
+	lifecycle.waitReturned(waitErr, lifecycle.unmountRequested.Load() || serveUnmount)
+	lifecycle.exitNormal()
 }

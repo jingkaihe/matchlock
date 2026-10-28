@@ -50,6 +50,13 @@ var (
 	ErrParseAllowList  = errors.New("parse allow-list result")
 )
 
+// VFS diagnostic errors
+var (
+	ErrParseVFSStats       = errors.New("parse vfs stats result")
+	ErrParseVFSDropSession = errors.New("parse vfs drop session result")
+	ErrVFSDropSessionMount = errors.New("vfs drop session mount is required")
+)
+
 // Close / Remove errors
 var (
 	ErrCloseTimeout            = errors.New("close timed out, process killed")

@@ -260,13 +260,7 @@ func runSandboxLauncher() {
 	}
 
 	// Filter out our internal env vars from the environment
-	var env []string
-	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "MATCHLOCK_CMD=") || strings.HasPrefix(e, "MATCHLOCK_ARG_") || strings.HasPrefix(e, sandboxLauncherEnvKey+"=") || strings.HasPrefix(e, "MATCHLOCK_USER=") {
-			continue
-		}
-		env = append(env, e)
-	}
+	env := filterSandboxEnv(os.Environ())
 
 	// Exec the real command (replaces this process)
 	err = syscall.Exec(binary, argv, env)
@@ -274,6 +268,25 @@ func runSandboxLauncher() {
 		fmt.Fprintf(os.Stderr, "matchlock: exec %s: %v\n", command, err)
 		os.Exit(127)
 	}
+}
+
+// filterSandboxEnv drops the internal MATCHLOCK_* variables the agent and
+// guest-init use to control the launcher, so the workload environment is
+// unchanged by them. MATCHLOCK_LOG_PATHS configures the guest runtimes'
+// observability and is not part of the workload contract.
+func filterSandboxEnv(environ []string) []string {
+	filtered := make([]string, 0, len(environ))
+	for _, e := range environ {
+		if strings.HasPrefix(e, "MATCHLOCK_CMD=") ||
+			strings.HasPrefix(e, "MATCHLOCK_ARG_") ||
+			strings.HasPrefix(e, sandboxLauncherEnvKey+"=") ||
+			strings.HasPrefix(e, "MATCHLOCK_USER=") ||
+			strings.HasPrefix(e, "MATCHLOCK_LOG_PATHS=") {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	return filtered
 }
 
 // applySandboxSysProcAttr configures the child process with:

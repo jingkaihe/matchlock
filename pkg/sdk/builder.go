@@ -82,6 +82,15 @@ func (b *SandboxBuilder) WithVFSInterception(cfg *VFSInterceptionConfig) *Sandbo
 	return b
 }
 
+// WithExactDestinations admits host mounts at arbitrary absolute guest paths
+// instead of confining every mount beneath the workspace. Each destination is
+// served by its own guest FUSE daemon, so a lost VFS session affects only that
+// mount.
+func (b *SandboxBuilder) WithExactDestinations() *SandboxBuilder {
+	b.opts.ExactDestinations = true
+	return b
+}
+
 // WithEnv sets a non-secret environment variable available to commands.
 func (b *SandboxBuilder) WithEnv(name, value string) *SandboxBuilder {
 	if b.opts.Env == nil {

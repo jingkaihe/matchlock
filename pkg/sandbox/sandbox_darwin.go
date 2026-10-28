@@ -7,12 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/observe"
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/jingkaihe/matchlock/pkg/lifecycle"
 	sandboxnet "github.com/jingkaihe/matchlock/pkg/net"
@@ -24,15 +25,25 @@ import (
 )
 
 type Sandbox struct {
-	id               string
-	config           *api.Config
-	machine          vm.Machine
-	netStack         *sandboxnet.NetworkStack
-	policy           *policy.Engine
-	vfsRoot          vfs.Provider
-	vfsHooks         *vfs.HookEngine
-	vfsServer        *vfs.VFSServer
-	vfsStopFunc      func()
+	id          string
+	config      *api.Config
+	machine     vm.Machine
+	netStack    *sandboxnet.NetworkStack
+	policy      *policy.Engine
+	vfsRoot     vfs.Provider
+	vfsHooks    *vfs.HookEngine
+	vfsServer   *vfs.VFSServer
+	vfsStopFunc func()
+	// vfsListener is the redacted listener kind/address description recorded in
+	// the persisted host VFS status document.
+	vfsListener string
+	// vfsProbe is the single-flight background host-side probe triggered by VFS
+	// session transitions (see vfs_host_status.go).
+	vfsProbe  vfsHostProbeState
+	eventSink *observe.Sink
+	// logPaths is the redaction mode for path-bearing event records. It is
+	// carried on the sandbox so the exec relay can reuse it.
+	logPaths         observe.PathMode
 	events           chan api.Event
 	stateMgr         *state.Manager
 	caPool           *sandboxnet.CAPool
@@ -50,6 +61,12 @@ type Options struct {
 	KernelPath    string
 	RootfsPaths   []string // Required: immutable lower image paths (base->top)
 	RootfsFSTypes []string // Optional fs type per lower image (defaults to erofs).
+	// LogPaths selects how paths appear in structured event records and is
+	// announced to the guest; the zero value keeps the prefix default.
+	LogPaths observe.PathMode
+	// LogLevel gates the host structured event sink. The zero value is info;
+	// observe.LevelOff disables recording.
+	LogLevel slog.Level
 }
 
 // newDarwinVMBackend builds the backend a create attempt uses. It is a seam:
@@ -256,6 +273,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		Privileged:          config.Privileged,
 		PrebuiltRootfs:      bootstrapRootfsPath,
 		ExtraDisks:          extraDisks,
+		LogPaths:            opts.LogPaths,
 		DNSServers:          config.Network.GetDNSServers(),
 		Hostname:            hostname,
 		AddHosts:            config.Network.AddHosts,
@@ -263,7 +281,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		NoNetwork:           noNetwork,
 	}
 	_ = lifecycleStore.SetResource(func(r *lifecycle.Resources) {
-		r.VsockPath = stateMgr.Dir(id) + "/vsock.sock"
+		r.VsockPath = filepath.Join(stateMgr.Dir(id), VFSVsockSocketName)
 	})
 
 	// Prepare overlay snapshots before creating the VZ VM process.
@@ -357,6 +375,8 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	var vfsHooks *vfs.HookEngine
 	var vfsServer *vfs.VFSServer
 	var vfsStopFunc func()
+	var vfsListenerDescription string
+	var eventSink *observe.Sink
 	if vfsEnabled {
 		vfsProviders, err := buildVFSProviders(config)
 		if err != nil {
@@ -373,8 +393,15 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 
 		vfsServer = vfs.NewVFSServer(vfsRoot)
 
+		// Attach the structured event sink before the listener starts so no
+		// accept or session record can be missed. NewSink never fails; a
+		// broken write target is counted in the sink and never returned here.
+		eventSink = newVFSHostEventSink(stateMgr.Dir(id), opts.LogLevel)
+		attachVFSHostEventSink(vfsServer, vfsHooks, eventSink, opts.LogPaths, id)
+
 		vfsListener, err := darwinMachine.SetupVFSListener()
 		if err != nil {
+			_ = eventSink.Close()
 			cleanupVM()
 			return nil, errx.Wrap(ErrVFSListener, err)
 		}
@@ -385,23 +412,13 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 			vfsListener.Close()
 		}
 
-		go func() {
-			for {
-				select {
-				case <-vfsStopCh:
-					return
-				default:
-					conn, err := vfsListener.Accept()
-					if err != nil {
-						if err == net.ErrClosed {
-							return
-						}
-						continue
-					}
-					go vfsServer.HandleConnection(conn)
-				}
-			}
-		}()
+		vfsListenerDescription = describeVFSListener(vfsListener, opts.LogPaths)
+		emitVFSStartupEvents(eventSink, id, describeVFSMounts(config, opts.LogPaths),
+			vfsListenerDescription, readResourceSnapshot())
+
+		// Accept-loop instrumentation only: the same listener is served, and
+		// net.ErrClosed still exits cleanly while other errors keep looping.
+		go serveVFSConnections(vfsStopCh, vfsListener, vfsServer.HandleConnection, eventSink, id)
 	}
 
 	sb = &Sandbox{
@@ -414,6 +431,9 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		vfsHooks:         vfsHooks,
 		vfsServer:        vfsServer,
 		vfsStopFunc:      vfsStopFunc,
+		vfsListener:      vfsListenerDescription,
+		eventSink:        eventSink,
+		logPaths:         opts.LogPaths,
 		events:           events,
 		stateMgr:         stateMgr,
 		caPool:           caPool,
@@ -430,6 +450,13 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		_ = sb.Close(ctx)
 		return nil, errx.Wrap(ErrLifecycleUpdate, err)
 	}
+	// The host status document is written at startup and refreshed at every VFS
+	// session transition. Attaching the observer and writing the initial
+	// snapshot can never fail sandbox creation.
+	if sb.vfsServer != nil {
+		sb.vfsServer.SetSessionObserver(sb.onVFSSessionChange)
+	}
+	sb.onVFSSessionChange()
 	if err := lifecycleStore.SetLastError(nil); err != nil {
 		_ = sb.Close(ctx)
 		return nil, errx.Wrap(ErrLifecycleUpdate, err)
@@ -576,11 +603,18 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		}
 	}
 
+	s.vfsProbe.stop()
 	if s.vfsStopFunc != nil {
 		s.vfsStopFunc()
 		markCleanup("vfs_stop", nil)
 	} else {
 		markCleanup("vfs_stop", nil)
+	}
+	if s.eventSink != nil {
+		_ = s.eventSink.Close()
+		markCleanup("vfs_events", nil)
+	} else {
+		markCleanup("vfs_events", nil)
 	}
 	if s.vfsRoot != nil {
 		if err := vfs.CloseProvider(s.vfsRoot); err != nil {

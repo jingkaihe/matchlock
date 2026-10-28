@@ -28,6 +28,7 @@ Matchlock is a Go-based micro-VM sandbox for running AI-generated code with:
 - `cmd/guest-init`: unified in-VM runtime entrypoint (init/agent/fused dispatch)
 - `internal/guestruntime/agent`: in-VM exec agent runtime
 - `internal/guestruntime/fused`: in-VM FUSE daemon runtime
+- `internal/observe`: shared JSONL event schema, path redaction, error classification, and the non-blocking `Sink` (bounded drop-oldest queue, size-capped rotation, failure-isolated async writer; a nil `*Sink` is a no-op) used by host and guest instrumentation (platform-neutral leaf package)
 - `pkg/sandbox`: sandbox lifecycle + exec relay
 - `pkg/image`: image pull/import/build + rootfs prep
 - `pkg/net`: interception, MITM, policy plumbing
@@ -161,6 +162,12 @@ Cross-platform test compilation (darwin/arm64):
   binary, tolerates only failures whose compiler errors point into
   `Code-Hex/vz`, runs `go vet ./...`, and supports `--self-test` for its
   classification helpers. It exits non-zero on any genuine non-cgo failure.
+- `scripts/linux-crosscompile-gate.sh` (also `mise run check:linux`, and part of
+  `mise run check`) is the Linux counterpart: it builds `./...` for linux/amd64
+  and linux/arm64, vets the linux/amd64 test surface, compiles the linux/amd64
+  acceptance test binary, and supports `--self-test` without invoking Go. It
+  catches linux-tagged compile breaks a darwin-only dev host would otherwise
+  miss.
 - `scripts/validate-darwin-altport-contract.py` (with `--self-test`) is the
   executable shape check for the out-of-repo darwin delivery contract
   `/home/kaladin/matchlock-work/matchlock-darwin-altport-contract.json`. It
@@ -302,6 +309,274 @@ explicit `WithOwner` > caller > upstream `0/0`. Every provider wrapper
 `withCaller` or the caller identity is silently dropped. This is what lets
 non-root git trust a FUSE-mounted repo without `safe.directory`.
 
+### VFS op instrumentation and stats
+
+`pkg/vfs` dispatch is instrumented through a wrapper (`dispatchForSession`) around
+the unchanged `dispatchRequest`: the wrapper records always-on per-op/`err_kind`
+counters and (sink permitting) `op` records, while a `opTrace.fail` helper keeps
+the guest-visible errno exactly as `errnoFromError` computes it. Error replies
+must always go through `opTrace.fail`/`failErrno` so the original error remains
+available for `err_original`; never change `errnoFromError`'s mapping to improve
+a log. `Stats()` returns the counter snapshot used by the diagnostic surfaces,
+op records take their path through `observe.RedactPath` with the server's
+`SetPathMode` (default prefix), and successes are sampled at debug level while
+failures are always recorded.
+
+`pkg/vfs` provider and hook instrumentation is separate from the request
+counters and must stay behaviour-neutral. `RealFSProvider.ResourceStats()`
+(and `ResourceStatsOf` for wrappers) returns always-on `opens`/`emfile`/`enospc`
+and `errors_by_op` counters kept in a shared `providerResourceCounters` pointer:
+`withCaller` clones and every wrapper (`MountRouter`, `interceptProvider`,
+`ReadonlyProvider`) forward that pointer or aggregate it, so no wrapper silently
+drops the counters. A `hostOpen` field on `RealFSProvider` is the (nil in
+production) low-level open seam tests use to drive a deterministic EMFILE/ENOSPC
+without touching process-wide `RLIMIT_NOFILE`. Error classification happens in
+one deferred counter per exported operation so an error is counted once and the
+returned value is never altered. `HookEngine.SetEventSink` makes a failing
+`before` hook (or an `after` hook that observed a failed operation) emit one
+`hook_error` record at warn level with `hook`, `phase`, `op`, redacted path,
+`dur_ms`, `err_kind` and `err_original`; a nil sink keeps the hook engine
+byte-identical to the pre-instrumentation behaviour.
+
+### VFS session registry
+
+`pkg/vfs/sessions.go` keeps an always-on, bounded registry of host VFS connections
+(`Sessions()`, `SessionCounters()`, `DropSession()`) that feeds the diagnostic
+surfaces: SIGUSR1 dumps, the persisted host status file, and the additive
+`vfs_stats`/`vfs_drop_session` RPC methods. `HandleConnection` registers on accept
+and marks the session closed exactly once with its close reason; a session is
+attributed to a guest mount from the first request path that matches the mount
+table via the optional `mountPathLookup` interface (`MountRouter.MountPathForPath`),
+and an unmatched path never drops or breaks the session. Only the most recent
+`maxRetainedClosedSessions` closed sessions are retained, while `SessionCounters`
+keeps the full lost total. Request counters are atomics; the registry lock is taken
+only on register/attribute/finish/error/snapshot, never on a successful dispatch.
+`DropSession` marks the session closed synchronously with `observe.ReasonDiagnostic`
+and closes the host side of the connection; the handler's deferred close then emits
+the recorded reason instead of the read error the forced close causes, so requests
+on that mount still fail with the same errno as before. Session and op records now
+carry `sessions_open`/`sessions_lost` in their `counters` block and the close record
+carries the redacted `mount`.
+
+### Host mount probe and persisted host VFS status file
+
+`VFSServer.Probe(guestPath)` performs one fresh, read-only internal dispatch
+(`OpGetattr` through the configured provider, including the interception wrapper) and
+returns ok, the mapped errno, `err_kind`, `err_original` and duration; the probe is a
+normal dispatch, so it increments the always-on counters and never changes session or
+protocol state. `VFSServer.Mounts()` enumerates configured guest mount paths through the
+optional `MountPaths` provider capability (`MountRouter` implements it; the intercept
+and read-only wrappers forward it and now also forward `MountPathForPath`, without which
+sessions on intercepted/read-only mounts were never attributed).
+
+`pkg/sandbox` persists the host half of `inspect --probe-mounts` to
+`<vm dir>/vfs/host-status.json` (`VFSStatus()`, `ProbeVFSMounts(ctx)`): listener,
+per-mount provider/session state, counters and the rlimit/fd snapshot. Writes are
+temp+rename (`vfsHostStatusRename` test seam) and never fail the caller; a failed write
+or rename leaves the previous complete document. Guest mount paths stay complete in the
+document (the CLI matches them against the VM config) while host paths are redacted per
+`--log-paths`. The document is refreshed at startup and at VFS session transitions via
+`VFSServer.SetSessionObserver`, which fires once on register, once on first mount
+attribution and once on close, runs outside registry locks, and recovers panics.
+
+### `matchlock inspect --probe-mounts` (operator diagnostic)
+
+`cmd/matchlock/cmd_inspect.go` keeps the pre-probe document byte-identical when the flag
+is off (the probe section is only marshaled through the embedding
+`inspectOutputWithProbe`). With the flag, `cmd/matchlock/inspect_probe_mounts.go` reports
+per configured mount `host_side` (`ok|error|unknown`) and `probe` (`live|persisted`)
+separately from `guest_session` (`ok|lost|unknown`): a healthy host side plus a lost guest
+session is the incident signature. The persisted `host_side` is produced in production by
+the read-only probe `sandbox.ProbeVFSMounts`, scheduled as a coalesced, bounded background
+pass by VFS session transitions (`sandbox.onVFSSessionChange`; one worker per sandbox,
+stopped in `Close`), so a mount the host can serve is recorded `ok`/`error` rather than
+always `unknown`. Host-side probing dials the Firecracker-style VFS UDS
+`sandbox.VFSProbeSocketPath(<vm dir>)` (`vsock.sock_5001`; `sandbox.ProbeVFSMountOverSocket`
+sends one CBOR-framed `OpGetattr`), so it is only `live` when that socket exists — QEMU
+(AF_VSOCK) and darwin (Virtualization.framework socket device) report the persisted
+`host-status.json` with `probe=persisted`. The guest half runs `cat
+/run/matchlock/vfs-status/<mount-id>.json` over the exec relay (`sandbox.ExecViaRelay`,
+injectable via `inspectProbeOptions.execGuest`) under one shared bounded timeout covering
+all mounts, so a hung exec cannot hang `inspect`; a missing document, relay error, timeout
+or decode failure is `guest_session=unknown` with a `guest_source` explaining why. Guest
+status paths/ids come from `guestfused.FusedStatusPath`/`FusedStatusMountID`, and the
+exported `FusedStatusStateOK`/`FusedStatusStateLost` constants let the host read the same
+values the guest writes. The guest daemon layout is recorded (`VFSHostStatus.FUSEDaemonRoots`,
+`VFSMountStatus.DaemonRoot`; `sandbox.VFSDaemonRoots`/`VFSDaemonRootForMount`): in the
+default single-daemon layout a mount beneath the workspace is served by the workspace
+daemon, so when the exact mount document is missing inspect retries once with the owning
+daemon root's document (derived from the VM config for older snapshots) and reports
+`guest_status_mount`, keeping a daemon-level `lost` (which covers every mount beneath it)
+visible as such. Probe reports go to stdout as JSON; the per-mount summary lines
+go to stderr. Host paths (state dir, status document, probe socket, mount host path) go
+through `observe.RedactPath` with the `--log-paths` mode; guest paths are not redacted.
+
+### SIGUSR1 host VFS session dump (RPC daemon diagnostic)
+
+`pkg/rpc/vfs_session_dump.go` installs an additive `SIGUSR1` handler for the `matchlock
+rpc` daemon (`startSessionDumpSignal`, started from `Handler.Run` on its own dedicated
+`os/signal` channel; `cmd/matchlock/signal.go` SIGINT/SIGTERM handling is untouched).
+The extracted `handleSessionDumpSignal(vm, fallbackSink, w)` is the testable body: it
+snapshots `VFSSessions()` (the always-on registry, including recently *closed* sessions
+so a just-lost session is still diagnosable), emits one `state` record per session with
+`reason=session_dump`, `session_id`, `session_state`, `session_requests`/
+`session_errors`, `close_reason`, `op`, `err_kind`/`err_original` and the process-wide
+`counters`, and writes a one-line summary per session to stderr. A dump with no VM, or
+against a backend without `VFSSessions`, emits exactly one `session_dump_no_vm`/
+`session_dump_unsupported` record instead of panicking; a nil sink only skips records.
+
+Capability interfaces stay optional and independently assertable (`vfsSessionListVM`,
+`vfsEventSinkVM`); `*sandbox.Sandbox` implements them via `VFSSessions()`/`VFSEventSink()`.
+The handler caches the most recent VM's sink (`Handler.dumpSink`) so a post-close dump
+still records into that VM's `events.jsonl`. Records are gated by one
+`sink.EnabledAt(slog.LevelInfo)` atomic check (the stderr summary is written either way),
+the registry snapshot is taken before any record is built, and the sink enqueue is
+non-blocking, so the signal goroutine can never block request serving. Tests drive the
+real goroutine through the `sessionDumpSignalNotify`/`sessionDumpSignalStop` seams rather
+than signalling the whole test process.
+
+### `matchlock log --source` (host event timeline)
+
+`cmd/matchlock/cmd_log.go` adds an additive `--source` selector (`console`, `events`, `all`;
+default `console`, which stays byte-identical to the previous behaviour). `events` prints the
+host `events.jsonl` records verbatim via `state.CopyEventsFile` (rotated `.1` generation
+first, then the current file; a missing file is not an error, so VMs that never emitted
+records print nothing and exit 0). `all` merges console and event lines by timestamp in
+`cmd/matchlock/log_merge.go`: an event record's `ts` and a leading console timestamp
+(`2026-10-28T00:00:00Z`, space-separated, or slog's `time=`) are parsed; a line without a
+parseable timestamp inherits the timestamp of the preceding line in its own file, and
+equal timestamps keep the stable file order (console before events). `-f/--follow` keeps
+flowing for every source: merged follow orders each poll batch instead of holding lines
+back, and a cancelled follow is not reported as an error. An invalid `--source` value
+fails with `ErrInvalidLogSource` naming the valid sources. `state.Manager.EventsPath(id)`
+is the single path helper (`<vm dir>/logs/events.jsonl`).
+
+### Sandbox VFS host startup observability
+
+When VFS mounts are configured, `pkg/sandbox` creates the per-VM host event sink at
+`<state dir>/logs/events.jsonl`, attaches it to the VFS server/hook engine with the
+resolved path mode and VM id, and records the redacted mount table (guest path ->
+provider type plus host path), listener kind/address, `RLIMIT_NOFILE` and open fd
+count as `state` records. The VFS accept paths record a non-`net.ErrClosed` failure as
+an `accept_error` record without changing control flow: the darwin loop keeps serving
+after such an error, while `pkg/vfs.Serve` (the linux/QEMU listener) still returns the
+error. Platform fd counting lives in `fdcount_linux.go` (`/proc/self/fd`) and
+`fdcount_darwin.go` (`/dev/fd`, read with `Readdirnames` because the fdescfs entries
+are live descriptors and `os.ReadDir`'s per-entry stat can fail on a busy process).
+
+### VFS session drop acceptance coverage
+
+`tests/acceptance/vfs_session_drop_test.go` (`//go:build acceptance`) is the
+end-to-end proof for the phase-0 visibility work: seed two `host_fs` mounts, read
+both (which attributes the host sessions to their guest mount paths), call the SDK
+`VFSDropSession(ctx, mount)`, then require the host `session_close` record with
+reason `diagnostic` in `<vm dir>/logs/events.jsonl`, exactly one guest
+`session_lost` with a documented `err_kind` in `<vm dir>/logs/vm.log`, `EIO` from
+the dropped mount, the guest status document reporting `lost` (sibling still
+`ok`), and the sibling mount plus `matchlock exec`/`list` still healthy. It runs
+on the macOS/Virtualization.framework host in seconds; the guest status document
+is read with `cat /run/matchlock/vfs-status/<mount-id>.json` over the exec relay.
+
+The session key in these records must correlate: the host derives the guest's
+`cid:port` from the connection peer (Virtualization.framework's
+`vz.VirtioSocketConnection` exposes the peer ports because its `net.Addr` is an
+unnamed socketpair; QEMU/AF_VSOCK exposes the peer address), and the guest
+resolves its real CID with `IOCTL_VM_SOCKETS_GET_LOCAL_CID` (on a connected client
+socket, whose `getsockname` reports `VMADDR_CID_ANY`; the pinned 6.19.8 kernel
+returns ENOTTY for the per-socket form and reports the CID on `/dev/vsock`, so
+both sources are tried) and pairs it with its port.
+`TestVFSDropSessionObservability` pins the equality on a vsock transport; only
+the Firecracker UDS path is exempt, because its host key is a socket path while
+the guest reports `cid:port` (the test then asserts non-empty keys only). When
+neither side can resolve a CID both fall back to the documented port-only
+`observe.SessionKey` form. `pkg/vfs`/`internal/guestruntime/fused` unit tests
+pin both forms with fake vsock addresses.
+
+Mount isolation for the test needs `sdk.WithExactDestinations()`
+(`CreateOptions.ExactDestinations` -> `vfs.exact_destinations`, additive and
+off by default): without it every mount beneath one workspace is served by a
+single guest `guest-fused` daemon over ONE VFS connection, so dropping that
+mount's session kills every mount in that workspace. Exact destinations give
+each destination its own daemon and session, which is the shape the incident VM
+used.
+
+### Exec relay session instrumentation
+
+`pkg/sandbox/exec_relay.go` records exec-relay connection lifecycle to the same
+host event sink (component `exec_relay`): one debug-level `session_open` and at
+most one `session_close` per connection, with the method name (`exec`,
+`exec_interactive`, `exec_pipe`, `port_forward`, `allow_list_*`), the redacted
+peer/socket identity, `dur_ms` and `err_kind`/`err_original`. The close reason is
+`client_disconnect` when the cancellation watcher observes the peer drop,
+`read_header` when no complete header arrived, `unknown` for an unrecognised
+first message, and `completed` otherwise.
+
+The close record is latched (`relaySession.finish` CAS), so the watcher and the
+handler can race without producing a duplicate record; instrumentation has no
+deadlines, retries or new error paths. `NewExecRelay` is unchanged and nil-safe;
+`NewExecRelayWithEventSink` injects a sink for tests, and `StartExecRelay`
+propagates the sandbox sink/path mode/VM id (which exist when VFS mounts are
+configured). Lifecycle records are gated at debug so the default level stays
+byte-identical.
+
+### Guest agent lifecycle instrumentation
+
+`internal/guestruntime/agent` records its own lifecycle to the guest console
+(captured in `<vm state dir>/logs/vm.log`) through an `internal/observe` sink
+whose `Options.Writer` is stderr; there is no sink file in the guest. The sink is
+asynchronous, bounded and failure-isolated, so a slow or broken console can only
+drop records and increment counters. `startAgentEventRecorder` is installed in
+`Run()`; tests inject a file-backed sink with `setAgentEventSink` and stub the
+vsock peer with `setVsockPeerAddrFn`.
+
+The agent emits debug-level `session_open`/`session_close` records for accepted
+connections on ports 5000 (exec) and 5002 (ready), carrying the service port as
+`listener` (`vsock:5000`) and the peer as `session` (`cid:port`), the same key
+the host VFS records use. `vsockPeerAddr` must use a raw `getpeername(2)` with
+the repo's `sockaddrVM`: Go's `syscall.Getpeername` has no AF_VSOCK mapping and
+returns EAFNOSUPPORT. The agent's `readFull` returns its own `ErrEOF` sentinel,
+so `agentErrKind` maps it to `observe.ErrKindEOF` for the close record.
+
+Exec sessions emit `op` records with reason `exec_start`/`exec_end` carrying
+`command` and `exit_code` (a pointer, so exit 0 is still recorded). The end
+record is latched (`execSession.finish` CAS) and emitted from a `defer`, so every
+handler exit path (including early errors) yields exactly one end record.
+`sendMessage` still ignores relay write errors but counts them
+(`relayWriteErrors`); the counter must never change the write result.
+
+### Guest fused VFS-session instrumentation
+
+`internal/guestruntime/fused` instruments the guest side of a `host_fs` mount
+without changing any FUSE reply: every former bare `return syscall.EIO` site
+now calls `(*VFSClient).fail(op, ino, err)`, which increments the always-on
+`errors_by_op`/total counters and returns the identical `syscall.EIO`. The
+first transport failure is latched (atomic CAS) and emits exactly one
+debug-level `session_lost` record (component `fused`, `err_kind`, requests so
+far, failing op/inode, `err_original`); later failures only increment counters,
+so a permanently broken mount cannot flood the guest console. Records go to the
+guest console via `startFusedEventRecorder` (a `observe.Options.Writer` sink on
+stderr, installed in `Run()`); tests inject a file sink with
+`setFusedEventSink`. `internal/guestruntime/fused/main.go` must contain no bare
+`syscall.EIO` (locked by `TestNoBareEIOInMain`).
+
+The guest `session` value is its local vsock `cid:port`, resolved once after
+dial with a raw `getsockname(2)` (`fusedLocalPeerAddr`, stubbed in tests via
+`fusedLocalPeerAddrFn`; AF_UNIX socketpairs have no vsock identity). The host
+observes the same address as the connection peer, so host `session_*` and guest
+`session_lost` records correlate on that key. Client counters are exposed by
+`(*VFSClient).Stats()` for later diagnostics.
+
+`internal/guestruntime/fused/status.go` writes a guest-local mount status
+document to `/run/matchlock/vfs-status/<short-sha256-of-mount-path>.json` (`ok`
+after mount completion, `lost` on the first failure with `last_error`/`last_op`,
+updated on later failures). The directory is outside every FUSE mount, so an
+operator can read it when the mount returns EIO. Writes are atomic (temp file in
+the same directory plus rename), and a write failure is logged once and ignored:
+it can never change a FUSE result. `FusedStatusDir`/`FusedStatusPath`/
+`FusedStatusMountID`/`FusedStatusRecord` are exported so the host CLI shares the
+naming rule; tests override the directory through `fusedStatusDirFn` and the
+rename step through `fusedStatusRename`.
+
 ### QEMU-only acceptance gating
 
 Tests that derive a `qm-*` TAP or need QEMU devices must gate on
@@ -309,6 +584,18 @@ Tests that derive a `qm-*` TAP or need QEMU devices must gate on
 which has no build tag and is unit-tested by `TestQEMUBackendGate`). On a KVM host
 the default Firecracker backend creates `fc-*` TAPs, so a `qm-*` assertion can
 never pass.
+
+### Observability settings transport
+
+`--log-paths` / `MATCHLOCK_LOG_PATHS` (`prefix` default, `full`, `hash`) chooses how
+paths are rendered in structured event records. The CLI validates it at startup
+(an invalid value fails every command). A non-default mode is announced to the
+guest as the `matchlock.log_paths=` kernel argument; `cmd/guest-init` parses it
+leniently (invalid -> `prefix`, never a boot failure) and exports
+`MATCHLOCK_LOG_PATHS` for the guest-fused/guest-agent runtimes. The guest agent
+filters that variable out of the workload environment via
+`filterSandboxEnv`, so it is not part of the workload contract. Default/`prefix`
+emits no kernel argument, keeping an unconfigured command line byte-identical.
 
 ### Guest swap device isolation
 
@@ -344,10 +631,24 @@ workload without `--swap` fails.
 - `allow_list_add`
 - `allow_list_delete`
 - `port_forward`
+- `vfs_stats` (additive diagnostic)
+- `vfs_drop_session` (additive diagnostic)
 - `cancel`
 - `close`
 
 `cancel` should reliably stop in-flight execution via context cancellation and connection teardown.
+
+`vfs_stats` and `vfs_drop_session` are optional backend capabilities
+(`vfsStatsVM`/`vfsDropSessionVM` in `pkg/rpc/vfs.go`), so a VM that does not
+implement them answers a clear "not supported" error (code `-32600`) instead
+of panicking and no existing `VM` mock/backend had to change. `vfs_stats`
+returns the always-on `vfs.VFSServer.Stats()` counters plus the host event sink
+`dropped` count; `vfs_drop_session` takes a guest `mount` path, closes exactly
+that mount's host-side VFS session with close reason `diagnostic`, and errors
+only for an unknown path. The sandbox side is
+`pkg/sandbox/vfs_diagnostics.go`; the SDK wrappers are
+`(*Client).VFSStats(ctx)` / `(*Client).VFSDropSession(ctx, mount)` in
+`pkg/sdk/vfs.go`.
 
 ## Kernel and Images (Minimal)
 

@@ -508,6 +508,98 @@ matchlock run --image alpine:latest \
 macOS keeps its existing IPv4 interception behaviour; the per-VM ULA link and the
 `ip6` table are Linux-only.
 
+## Troubleshooting: lost VFS sessions
+
+A `host_fs` FUSE mount inside a running sandbox can lose its host VFS session
+while the guest daemon stays alive. Every operation on that mount then fails
+with `EIO` — including `stat` of the mount root — so you cannot diagnose it
+through the filesystem. Matchlock records enough host and guest state to
+distinguish "host VFS server healthy" from "guest session dead" in minutes.
+
+This diagnostics surface is **visibility-only**: there is no reconnect and no
+retry, no new timeouts, the errno returned to the guest is unchanged (`EIO`),
+and `kill`/`gc`/`exec` semantics are unchanged. A broken log sink can never
+change an operation's result.
+
+### Event timeline
+
+Host records are written as JSONL to `~/.matchlock/vms/<vm-id>/logs/events.jsonl`
+(`<state dir>/logs/events.jsonl`; the sink may rotate the previous generation to
+`events.jsonl.1`, so read both for a complete timeline). Guest records go to the
+guest console, which is captured at `<state dir>/logs/vm.log`. Records carry no
+file contents.
+
+Documented record fields are `ts`, `vm_id`, `side` (`host`|`guest`), `component`
+(`vfs`, `exec_relay`, `fused`, `agent`), `event`, `reason`, `session` (vsock
+`cid:port`), `mount` (guest path), `provider`, `op`, `ino`, `bytes`, `dur_ms`,
+`err_kind`, `errno_mapped`, `err_original`, and `counters`. Documented events are
+`session_open`, `session_close` (with an exit reason such as `read_header`,
+`read_body`, `cbor_decode`, `marshal`, `write`, `diagnostic`), `session_lost`,
+`op`, `hook_error`, `accept_error`, and `state`.
+
+Paths in records are redacted with `--log-paths` / `MATCHLOCK_LOG_PATHS`:
+`prefix` (default; first two components plus `...`), `full`, or `hash`. An
+invalid value fails at startup rather than silently changing the redaction
+policy; the resolved mode is handed to the guest through the kernel command
+line.
+
+### Guest mount status file
+
+`guest-fused` writes `/run/matchlock/vfs-status/<mount-id>.json`, where
+`<mount-id>` is the first 16 hex characters of `sha256(mount path)`. The file is
+outside every FUSE mount on purpose, so it stays readable when the mount returns
+`EIO`. Fields: `mount`, `state` (`ok`|`lost`), `since`, `last_error`, `last_op`,
+`requests`. A mount reporting `lost` with a healthy host side is the incident
+signature.
+
+### Reading the timeline and probing mounts
+
+```bash
+# Host event timeline only (missing file prints nothing and exits 0)
+matchlock log <id> --source=events
+
+# Console/guest log merged with host events by timestamp
+matchlock log <id> --source=all
+
+# Default: console log only, byte-identical to previous releases
+matchlock log <id> --source=console
+```
+
+`matchlock inspect <id> --probe-mounts` is a read-only diagnostic. It reports,
+per configured mount, `host_side` (`ok`|`error`|`unknown`) with
+`probe=live|persisted`, and separately `guest_session` (`ok`|`lost`|`unknown`) read
+from the guest status file. `probe=live` means this command dialed the host VFS
+listener; `probe=persisted` means it read the last snapshot from
+`<state dir>/vfs/host-status.json` because the backend has no dialable UDS
+listener (QEMU and macOS). The JSON report goes to stdout and one summary line
+per mount goes to stderr.
+
+### On-demand session dump
+
+Sending `SIGUSR1` to the `matchlock rpc` daemon (`kill -USR1 <pid>`) is additive
+to the existing SIGINT/SIGTERM handling: it writes one `state` record with
+`reason=session_dump` per known VFS session (peer, mount, state, counters, close
+reason, last error) to the host timeline and one summary line per session to
+stderr. A dump with no VM records `session_dump_no_vm`; a backend without a
+session registry records `session_dump_unsupported`. The handler only reads
+state and enqueues records without blocking, so it cannot stall request serving.
+
+### Additive RPC diagnostics
+
+The `matchlock rpc` server also exposes two optional, additive JSON-RPC methods.
+`vfs_stats` (no params) returns the always-on `requests`, `errors`,
+`sessions_open`, `sessions_lost`, `dropped`, `ops` and `errors_by_kind` counters.
+`vfs_drop_session` takes `{"mount": "/workspace"}` and deliberately closes the
+host side of exactly that mount's session with `close_reason=diagnostic`,
+returning the closed session (`id`, `session`, `mount`, `state`,
+`close_reason`, `requests`, `errors`); other mounts keep serving and the guest
+still sees `EIO`. Both are available in the SDK as `VFSStats` and
+`VFSDropSession`; a backend that does not implement them answers a clear
+"not supported" error.
+
+See [VFS Interception](docs/vfs-interception.md#observability-and-troubleshooting)
+for the full record schema and a diagnosis walkthrough.
+
 ## Architecture
 
 ```mermaid

@@ -30,12 +30,14 @@ var (
 
 // Exec errors
 var (
-	ErrVMNotFound      = errors.New("VM not found")
-	ErrExecFailed      = errors.New("exec failed")
-	ErrPipeExecFailed  = errors.New("pipe exec failed")
-	ErrSetRawMode      = errors.New("setting raw mode")
-	ErrInteractiveExec = errors.New("interactive exec failed")
-	ErrReadVMLog       = errors.New("read VM log")
+	ErrVMNotFound       = errors.New("VM not found")
+	ErrExecFailed       = errors.New("exec failed")
+	ErrPipeExecFailed   = errors.New("pipe exec failed")
+	ErrSetRawMode       = errors.New("setting raw mode")
+	ErrInteractiveExec  = errors.New("interactive exec failed")
+	ErrReadVMLog        = errors.New("read VM log")
+	ErrWriteVMLog       = errors.New("write VM log")
+	ErrInvalidLogSource = errors.New("invalid log source")
 )
 
 // Pull errors
@@ -53,6 +55,11 @@ var (
 var (
 	ErrBuildRootfs           = errors.New("failed to build rootfs")
 	ErrImageIdentityMismatch = errors.New("image identity mismatch")
+)
+
+// Observability errors
+var (
+	ErrInvalidLogPaths = errors.New("invalid log paths setting")
 )
 
 // Run errors

@@ -69,6 +69,16 @@ func buildVFSProviders(config *api.Config) (map[string]vfs.Provider, error) {
 	return vfsProviders, nil
 }
 
+// VFSFUSEMountpoints returns the guest directory paths that need their own FUSE
+// daemon for this VM config. It is the exported form of the rule guest-init and
+// the sandbox both use: nil in the default single-workspace layout, and the
+// non-nested exact-destination mountpoints in exact-destinations mode. The
+// inspect CLI uses it to derive the owning guest-fused daemon root for a mount
+// when a status document predates the recorded daemon roots.
+func VFSFUSEMountpoints(config *api.Config) []string {
+	return exactFUSEMountpoints(config)
+}
+
 // exactFUSEMountpoints returns the guest directory paths that need their own
 // FUSE mount so exact absolute work/repository paths are physically reachable in
 // the guest. In legacy (non-exact) mode it returns nil: the single workspace

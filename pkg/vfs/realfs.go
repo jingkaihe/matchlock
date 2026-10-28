@@ -49,6 +49,17 @@ type RealFSProvider struct {
 	leaf       string
 	leafDev    uint64
 	leafIno    uint64
+
+	// stats counts host-side resource usage (fd opens, EMFILE/ENOSPC results
+	// and the per-operation error distribution). It is a shared pointer so
+	// withCaller clones and every wrapper that forwards this provider report
+	// the same counters. Nothing here affects returned errors or semantics.
+	stats *providerResourceCounters
+
+	// hostOpen is the low-level open used for confined roots. It is nil in
+	// production (os.Root.OpenFile) and injectable in tests so a specific
+	// resource failure (for example EMFILE) can be driven deterministically.
+	hostOpen func(root *os.Root, name string, flags int, mode os.FileMode) (*os.File, error)
 }
 
 // NewRealFSProvider opens the named root directory and confines every
@@ -57,7 +68,7 @@ type RealFSProvider struct {
 // file (as opposed to a directory) selects single-file mode. The constructor
 // keeps its nil-return signature for compatibility with existing callers.
 func NewRealFSProvider(root string) *RealFSProvider {
-	p := &RealFSProvider{root: root}
+	p := &RealFSProvider{root: root, stats: &providerResourceCounters{}}
 	if root == "" {
 		p.rootErr = syscall.ENOENT
 		return p
@@ -93,7 +104,7 @@ func NewRealFSProvider(root string) *RealFSProvider {
 	// a symlink that resolves outside the parent, so a source that is already a
 	// symlink is resolved once against the pinned parent and its target identity
 	// is what is pinned; a later replacement still fails the identity check.
-	f, err := p.parentRoot.OpenFile(leaf, os.O_RDONLY, 0)
+	f, err := p.openHostFile(p.parentRoot, leaf, os.O_RDONLY, 0)
 	if err != nil {
 		p.closeFileRoot()
 		p.rootErr = err
@@ -214,7 +225,18 @@ func (p *RealFSProvider) applyOwner(fi FileInfo) FileInfo {
 // the handle reports the provider default 0/0.
 func (p *RealFSProvider) newHandle(f *os.File) *realHandle {
 	uid, gid := p.effectiveOwner()
-	return &realHandle{file: f, ownerUID: uid, ownerGID: gid}
+	return &realHandle{file: f, ownerUID: uid, ownerGID: gid, stats: p.stats}
+}
+
+// openHostFile performs the low-level host open and counts the attempt. The
+// resulting error is classified by the calling operation's counter defer, so a
+// failed open is never counted twice.
+func (p *RealFSProvider) openHostFile(root *os.Root, name string, flags int, mode os.FileMode) (*os.File, error) {
+	p.noteOpen()
+	if p != nil && p.hostOpen != nil {
+		return p.hostOpen(root, name, flags, mode)
+	}
+	return root.OpenFile(name, flags, mode)
 }
 
 func (p *RealFSProvider) Readonly() bool { return false }
@@ -296,7 +318,7 @@ func (p *RealFSProvider) openLeaf(flags int, mode os.FileMode) (*os.File, error)
 	if err != nil {
 		return nil, err
 	}
-	f, err := parent.OpenFile(leaf, flags, mode)
+	f, err := p.openHostFile(parent, leaf, flags, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +334,8 @@ func (p *RealFSProvider) openLeaf(flags int, mode os.FileMode) (*os.File, error)
 	return f, nil
 }
 
-func (p *RealFSProvider) Stat(path string) (FileInfo, error) {
+func (p *RealFSProvider) Stat(path string) (_ FileInfo, err error) {
+	defer func() { p.countError(providerOpStat, err) }()
 	if !p.isDir {
 		return p.fileStat(path)
 	}
@@ -332,7 +355,8 @@ func (p *RealFSProvider) Stat(path string) (FileInfo, error) {
 	return p.applyOwner(NewFileInfoWithSys(info.Name(), info.Size(), info.Mode(), info.ModTime(), info.IsDir(), info.Sys())), nil
 }
 
-func (p *RealFSProvider) ReadDir(path string) ([]DirEntry, error) {
+func (p *RealFSProvider) ReadDir(path string) (_ []DirEntry, err error) {
+	defer func() { p.countError(providerOpReadDir, err) }()
 	if !p.isDir {
 		return nil, syscall.ENOTDIR
 	}
@@ -361,7 +385,8 @@ func (p *RealFSProvider) ReadDir(path string) ([]DirEntry, error) {
 	return result, nil
 }
 
-func (p *RealFSProvider) Open(path string, flags int, mode os.FileMode) (Handle, error) {
+func (p *RealFSProvider) Open(path string, flags int, mode os.FileMode) (_ Handle, err error) {
+	defer func() { p.countError(providerOpOpen, err) }()
 	if !p.isDir {
 		if !isMountRoot(path) {
 			return nil, syscall.ENOTDIR
@@ -378,14 +403,15 @@ func (p *RealFSProvider) Open(path string, flags int, mode os.FileMode) (Handle,
 	if err != nil {
 		return nil, err
 	}
-	f, err := root.OpenFile(p.rootPath(path), flags, mode)
+	f, err := p.openHostFile(root, p.rootPath(path), flags, mode)
 	if err != nil {
 		return nil, err
 	}
 	return p.newHandle(f), nil
 }
 
-func (p *RealFSProvider) Create(path string, mode os.FileMode) (Handle, error) {
+func (p *RealFSProvider) Create(path string, mode os.FileMode) (_ Handle, err error) {
+	defer func() { p.countError(providerOpCreate, err) }()
 	if !p.isDir {
 		if !isMountRoot(path) {
 			return nil, syscall.ENOTDIR
@@ -410,14 +436,15 @@ func (p *RealFSProvider) Create(path string, mode os.FileMode) (Handle, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := root.OpenFile(p.rootPath(path), os.O_CREATE|os.O_RDWR|os.O_TRUNC, mode)
+	f, err := p.openHostFile(root, p.rootPath(path), os.O_CREATE|os.O_RDWR|os.O_TRUNC, mode)
 	if err != nil {
 		return nil, err
 	}
 	return p.newHandle(f), nil
 }
 
-func (p *RealFSProvider) Mkdir(path string, mode os.FileMode) error {
+func (p *RealFSProvider) Mkdir(path string, mode os.FileMode) (err error) {
+	defer func() { p.countError(providerOpMkdir, err) }()
 	if !p.isDir {
 		return syscall.ENOTDIR
 	}
@@ -428,7 +455,8 @@ func (p *RealFSProvider) Mkdir(path string, mode os.FileMode) error {
 	return root.Mkdir(p.rootPath(path), mode)
 }
 
-func (p *RealFSProvider) Chmod(path string, mode os.FileMode) error {
+func (p *RealFSProvider) Chmod(path string, mode os.FileMode) (err error) {
+	defer func() { p.countError(providerOpChmod, err) }()
 	if !p.isDir {
 		if !isMountRoot(path) {
 			return syscall.ENOTDIR
@@ -449,7 +477,8 @@ func (p *RealFSProvider) Chmod(path string, mode os.FileMode) error {
 	return root.Chmod(p.rootPath(path), mode)
 }
 
-func (p *RealFSProvider) Remove(path string) error {
+func (p *RealFSProvider) Remove(path string) (err error) {
+	defer func() { p.countError(providerOpRemove, err) }()
 	if !p.isDir {
 		if !isMountRoot(path) {
 			return syscall.ENOTDIR
@@ -477,7 +506,8 @@ func (p *RealFSProvider) Remove(path string) error {
 	return root.Remove(p.rootPath(path))
 }
 
-func (p *RealFSProvider) RemoveAll(path string) error {
+func (p *RealFSProvider) RemoveAll(path string) (err error) {
+	defer func() { p.countError(providerOpRemoveAll, err) }()
 	if !p.isDir {
 		if isMountRoot(path) {
 			return syscall.EBUSY
@@ -497,7 +527,8 @@ func (p *RealFSProvider) RemoveAll(path string) error {
 	return root.RemoveAll(p.rootPath(path))
 }
 
-func (p *RealFSProvider) Rename(oldPath, newPath string) error {
+func (p *RealFSProvider) Rename(oldPath, newPath string) (err error) {
+	defer func() { p.countError(providerOpRename, err) }()
 	if !p.isDir {
 		return syscall.ENOTDIR
 	}
@@ -508,7 +539,8 @@ func (p *RealFSProvider) Rename(oldPath, newPath string) error {
 	return root.Rename(p.rootPath(oldPath), p.rootPath(newPath))
 }
 
-func (p *RealFSProvider) Symlink(target, link string) error {
+func (p *RealFSProvider) Symlink(target, link string) (err error) {
+	defer func() { p.countError(providerOpSymlink, err) }()
 	if !p.isDir {
 		return syscall.ENOTDIR
 	}
@@ -524,7 +556,8 @@ func (p *RealFSProvider) Symlink(target, link string) error {
 	return root.Symlink(target, p.rootPath(link))
 }
 
-func (p *RealFSProvider) Readlink(path string) (string, error) {
+func (p *RealFSProvider) Readlink(path string) (_ string, err error) {
+	defer func() { p.countError(providerOpReadlink, err) }()
 	if !p.isDir {
 		if !isMountRoot(path) {
 			return "", syscall.ENOTDIR
@@ -556,7 +589,8 @@ func (p *RealFSProvider) Readlink(path string) (string, error) {
 // the confined root. os.Root.Link restricts both names beneath the root and
 // refuses links that traverse an escaping symlink. A single-file mount has no
 // directory children, so hard-linking within it is unsupported.
-func (p *RealFSProvider) Link(oldName, newName string) error {
+func (p *RealFSProvider) Link(oldName, newName string) (err error) {
+	defer func() { p.countError(providerOpLink, err) }()
 	if !p.isDir {
 		return syscall.ENOTDIR
 	}
@@ -567,7 +601,8 @@ func (p *RealFSProvider) Link(oldName, newName string) error {
 	return root.Link(p.rootPath(oldName), p.rootPath(newName))
 }
 
-func (p *RealFSProvider) Fsync(path string) error {
+func (p *RealFSProvider) Fsync(path string) (err error) {
+	defer func() { p.countError(providerOpFsync, err) }()
 	if !p.isDir {
 		if !isMountRoot(path) {
 			return syscall.ENOTDIR
@@ -583,7 +618,7 @@ func (p *RealFSProvider) Fsync(path string) error {
 	if err != nil {
 		return err
 	}
-	f, err := root.Open(p.rootPath(path))
+	f, err := p.openHostFile(root, p.rootPath(path), os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -618,18 +653,50 @@ type realHandle struct {
 	file     *os.File
 	ownerUID *uint32
 	ownerGID *uint32
+	// stats is shared with the owning provider so handle-level resource
+	// failures (EMFILE/ENOSPC on write and friends) are counted too.
+	stats *providerResourceCounters
 }
 
-func (h *realHandle) Read(p []byte) (int, error)                { return h.file.Read(p) }
-func (h *realHandle) ReadAt(p []byte, off int64) (int, error)   { return h.file.ReadAt(p, off) }
-func (h *realHandle) Write(p []byte) (int, error)               { return h.file.Write(p) }
-func (h *realHandle) WriteAt(p []byte, off int64) (int, error)  { return h.file.WriteAt(p, off) }
-func (h *realHandle) Seek(off int64, whence int) (int64, error) { return h.file.Seek(off, whence) }
-func (h *realHandle) Close() error                              { return h.file.Close() }
-func (h *realHandle) Sync() error                               { return h.file.Sync() }
-func (h *realHandle) Truncate(size int64) error                 { return h.file.Truncate(size) }
+func (h *realHandle) Read(p []byte) (n int, err error) {
+	defer func() { h.stats.countError(providerOpHandleRead, err) }()
+	return h.file.Read(p)
+}
 
-func (h *realHandle) Stat() (FileInfo, error) {
+func (h *realHandle) ReadAt(p []byte, off int64) (n int, err error) {
+	defer func() { h.stats.countError(providerOpHandleRead, err) }()
+	return h.file.ReadAt(p, off)
+}
+
+func (h *realHandle) Write(p []byte) (n int, err error) {
+	defer func() { h.stats.countError(providerOpHandleWrite, err) }()
+	return h.file.Write(p)
+}
+
+func (h *realHandle) WriteAt(p []byte, off int64) (n int, err error) {
+	defer func() { h.stats.countError(providerOpHandleWrite, err) }()
+	return h.file.WriteAt(p, off)
+}
+
+func (h *realHandle) Seek(off int64, whence int) (int64, error) { return h.file.Seek(off, whence) }
+
+func (h *realHandle) Close() (err error) {
+	defer func() { h.stats.countError(providerOpHandleClose, err) }()
+	return h.file.Close()
+}
+
+func (h *realHandle) Sync() (err error) {
+	defer func() { h.stats.countError(providerOpHandleSync, err) }()
+	return h.file.Sync()
+}
+
+func (h *realHandle) Truncate(size int64) (err error) {
+	defer func() { h.stats.countError(providerOpHandleTruncate, err) }()
+	return h.file.Truncate(size)
+}
+
+func (h *realHandle) Stat() (_ FileInfo, err error) {
+	defer func() { h.stats.countError(providerOpHandleStat, err) }()
 	info, err := h.file.Stat()
 	if err != nil {
 		return FileInfo{}, err

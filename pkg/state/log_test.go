@@ -85,3 +85,67 @@ func TestCopyLogFileFollow(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 }
+
+func TestCopyEventsFileReadsRotatedGenerationFirst(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	require.NoError(t, os.WriteFile(path+".1", []byte("rotated-1\nrotated-2\n"), 0644))
+	require.NoError(t, os.WriteFile(path, []byte("current-1\n"), 0644))
+
+	var out bytes.Buffer
+	require.NoError(t, CopyEventsFile(context.Background(), path, &out, false))
+	assert.Equal(t, "rotated-1\nrotated-2\ncurrent-1\n", out.String())
+}
+
+func TestCopyEventsFileMissingIsNotAnError(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	require.NoError(t, CopyEventsFile(context.Background(),
+		filepath.Join(t.TempDir(), "missing", "events.jsonl"), &out, false))
+	assert.Empty(t, out.String())
+}
+
+func TestCopyEventsFileFollow(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte("first\n"), 0644))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- CopyEventsFile(ctx, path, &out, true)
+	}()
+
+	require.Eventually(t, func() bool { return out.String() == "first\n" }, time.Second, 10*time.Millisecond)
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	require.NoError(t, err)
+	_, err = f.WriteString("second\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	require.Eventually(t, func() bool { return out.String() == "first\nsecond\n" }, time.Second, 10*time.Millisecond)
+
+	cancel()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("CopyEventsFile did not return after cancellation")
+	}
+}
+
+func TestManagerEventsPath(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManagerWithDir(t.TempDir())
+	assert.Equal(t, filepath.Join(mgr.Dir("vm-1"), "logs", "events.jsonl"), mgr.EventsPath("vm-1"))
+}
