@@ -1,6 +1,7 @@
 package net
 
 import (
+	"bufio"
 	"io"
 	"net"
 )
@@ -51,4 +52,52 @@ func relayHalfClose(a, b net.Conn) {
 
 	<-done
 	<-done
+}
+
+// drainBuffered writes the bytes already sitting in r's buffer to dst without
+// reading anything further from the underlying connection.
+//
+// This matters for a protocol upgrade: http.ReadResponse/http.ReadRequest stop
+// at the end of the message they parsed, so whatever the peer wrote after that
+// head in the same segment stays inside the bufio.Reader. For a WebSocket
+// handshake the upstream's first frame (e.g. session.created) is routinely
+// coalesced with the 101 head, and the client's first frame with its request;
+// handing the raw connections to a byte relay without draining those buffers
+// would silently discard them.
+func drainBuffered(dst io.Writer, r *bufio.Reader) error {
+	n := r.Buffered()
+	if n == 0 {
+		return nil
+	}
+	prefix := make([]byte, n)
+	if _, err := io.ReadFull(r, prefix); err != nil {
+		return err
+	}
+	_, err := dst.Write(prefix)
+	return err
+}
+
+// relayUpgraded turns an already-established, successfully upgraded connection
+// (HTTP 101 Switching Protocols) into a transparent byte relay.
+//
+// The upgrade ends the HTTP semantics of the connection: after the head the
+// bytes are no longer messages, so each direction's buffered prefix must be
+// forwarded before the raw copy starts, or the first post-upgrade frame in each
+// direction is lost. Once both prefixes are delivered it defers to
+// relayHalfClose, which propagates each EOF as a write-side half-close and
+// returns only after both directions have finished — never setting a deadline
+// and never aborting the other direction on the first EOF, because a WebSocket
+// peer may half-close while the server keeps sending.
+//
+// A failed prefix write is ignored: the connection is already broken, and
+// relayHalfClose's copies observe the same failure and finish the relay. The
+// caller owns both connections; this helper never closes them.
+func relayUpgraded(guest net.Conn, guestReader *bufio.Reader, upstream net.Conn, upstreamReader *bufio.Reader) {
+	// Upstream first, because the guest is normally already blocked reading the
+	// response to its handshake: this delivers the coalesced server frame before
+	// anything else. The guest prefix then unblocks the upstream's own read.
+	_ = drainBuffered(guest, upstreamReader)
+	_ = drainBuffered(upstream, guestReader)
+
+	relayHalfClose(guest, upstream)
 }

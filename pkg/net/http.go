@@ -37,21 +37,47 @@ type HTTPInterceptor struct {
 	// and is a seam for tests that need to observe the dial target or avoid real
 	// network traffic.
 	dial func(network, addr string) (net.Conn, error)
+	// upstreamTLSConfig builds the client TLS config for the upstream leg of an
+	// intercepted HTTPS session. It defaults to defaultUpstreamTLSConfig (full
+	// root verification against the host trust store) and exists only so tests
+	// can trust a locally generated upstream certificate by supplying RootCAs —
+	// production verification is never weakened with InsecureSkipVerify.
+	upstreamTLSConfig func(serverName string) *tls.Config
 }
 
 func NewHTTPInterceptor(pol *policy.Engine, events chan api.Event, caPool *CAPool) *HTTPInterceptor {
 	return &HTTPInterceptor{
-		policy:   pol,
-		events:   events,
-		caPool:   caPool,
-		connPool: newUpstreamConnPool(),
-		dial:     defaultDial,
+		policy:            pol,
+		events:            events,
+		caPool:            caPool,
+		connPool:          newUpstreamConnPool(),
+		dial:              defaultDial,
+		upstreamTLSConfig: defaultUpstreamTLSConfig,
 	}
 }
 
 // defaultDial opens a TCP connection with the upstream dial timeout.
 func defaultDial(network, addr string) (net.Conn, error) {
 	return net.DialTimeout(network, addr, 30*time.Second)
+}
+
+// defaultUpstreamTLSConfig is the production upstream TLS config: it verifies
+// the upstream chain against the host trust store and sends serverName as SNI.
+// It deliberately sets no InsecureSkipVerify.
+func defaultUpstreamTLSConfig(serverName string) *tls.Config {
+	return &tls.Config{ServerName: serverName}
+}
+
+// upstreamTLSConfigFor resolves the upstream TLS config for serverName through
+// the upstreamTLSConfig seam, falling back to the production default when the
+// seam is unset so a zero-value interceptor still works instead of panicking on
+// a nil function call.
+func (i *HTTPInterceptor) upstreamTLSConfigFor(serverName string) *tls.Config {
+	build := i.upstreamTLSConfig
+	if build == nil {
+		build = defaultUpstreamTLSConfig
+	}
+	return build(serverName)
 }
 
 // allowedDialIPForFamily resolves host (which may carry a port) through the
@@ -201,6 +227,31 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 			return
 		}
 
+		if isProtocolUpgrade(modifiedResp) {
+			// A 101 ends the HTTP/1.1 message loop for this connection: the
+			// upstream has switched protocols, so everything after the head is
+			// opaque bytes and must not be parsed as another request/response.
+			// Forward the head verbatim, then relay raw bytes in both
+			// directions, draining the frames each side already has buffered
+			// (the upstream's first message is normally coalesced with the 101,
+			// and the client may flush its first frame with the handshake).
+			//
+			// The upgraded upstream connection is NOT returned to the pool: a
+			// later request to this host would otherwise be written onto the
+			// live WebSocket stream. get() already popped it, so closing it
+			// after the relay is enough.
+			i.emitEvent(modifiedReq, modifiedResp, host, time.Since(start))
+			if err := writeResponse(guestConn, modifiedResp); err != nil {
+				resp.Body.Close()
+				pc.conn.Close()
+				return
+			}
+			resp.Body.Close()
+			relayUpgraded(guestConn, guestReader, pc.conn, pc.reader)
+			pc.conn.Close()
+			return
+		}
+
 		if isStreamingResponse(modifiedResp) {
 			i.emitEvent(modifiedReq, modifiedResp, host, time.Since(start))
 			err := writeResponseHeadersAndStreamBody(guestConn, modifiedResp)
@@ -282,9 +333,10 @@ func (i *HTTPInterceptor) HandleHTTPS(guestConn net.Conn, dstIP string, dstPort 
 	if err != nil {
 		return
 	}
-	realConn := tls.Client(rawConn, &tls.Config{
-		ServerName: serverName,
-	})
+	// The upstream TLS config comes from the upstreamTLSConfig seam so tests can
+	// trust a locally generated certificate; its default keeps full root
+	// verification against the host trust store and sends serverName as SNI.
+	realConn := tls.Client(rawConn, i.upstreamTLSConfigFor(serverName))
 	if err := realConn.Handshake(); err != nil {
 		realConn.Close()
 		return
@@ -323,6 +375,29 @@ func (i *HTTPInterceptor) HandleHTTPS(guestConn net.Conn, dstIP string, dstPort 
 			i.emitBlockedEvent(modifiedReq, serverName, err.Error())
 			writeHTTPError(tlsConn, http.StatusForbidden, "Blocked by policy")
 			resp.Body.Close()
+			return
+		}
+
+		if isProtocolUpgrade(modifiedResp) {
+			// A 101 ends the HTTP/1.1 message loop for this connection: the
+			// upstream has switched protocols, so everything after the head is
+			// opaque bytes and must not be parsed as another request/response.
+			// Forward the head verbatim, then relay raw bytes in both
+			// directions, draining the frames each side already has buffered —
+			// the upstream's first message is normally coalesced with the 101
+			// in one TLS record, and the client may flush its first frame with
+			// the handshake.
+			//
+			// There is no connection pool on this path, and the deferred
+			// realConn.Close()/tlsConn.Close() only run once the relay returns.
+			// resp.Body is http.NoBody for a 101, so it is only ever closed.
+			i.emitEvent(modifiedReq, modifiedResp, serverName, time.Since(start))
+			if err := writeResponse(tlsConn, modifiedResp); err != nil {
+				resp.Body.Close()
+				return
+			}
+			resp.Body.Close()
+			relayUpgraded(tlsConn, guestReader, realConn, serverReader)
 			return
 		}
 
@@ -427,6 +502,21 @@ func writeResponse(conn net.Conn, resp *http.Response) error {
 		return err
 	}
 	return bw.Flush()
+}
+
+// isProtocolUpgrade reports whether resp is a successful protocol switch
+// (101 Switching Protocols). Such a response ends the HTTP/1.1 message loop for
+// the connection: the bytes that follow the head are the upgraded protocol, not
+// the next request/response, so the handlers must hand the connection to
+// relayUpgraded instead of looping back into http.ReadRequest.
+//
+// Go's http.ReadResponse treats every 1xx as bodyless, so a 101 arrives with
+// ContentLength 0 and http.NoBody; isStreamingResponse is false for it and
+// resp.Write reproduces the head without a Content-Length, which is exactly what
+// an upgrading client expects. Status alone is the trigger — an upstream that
+// answers 101 has committed to the switch.
+func isProtocolUpgrade(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode == http.StatusSwitchingProtocols
 }
 
 func isStreamingResponse(resp *http.Response) bool {
