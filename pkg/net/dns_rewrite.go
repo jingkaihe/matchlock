@@ -87,6 +87,9 @@ type dnsForwarderSettings struct {
 	// probeBudget bounds the TOTAL A-probe time, across the whole resolver
 	// fallback list; 0 means dnsProbeBudget.
 	probeBudget time.Duration
+	// relayBudget bounds the TOTAL relay time for one guest query, across the
+	// whole resolver fallback list; 0 means dnsUpstreamTimeout.
+	relayBudget time.Duration
 }
 
 const (

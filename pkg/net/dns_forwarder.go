@@ -83,6 +83,9 @@ type DNSForwarder struct {
 	// probeBudget bounds the TOTAL A-probe time across the whole resolver
 	// fallback list; 0 means dnsProbeBudget.
 	probeBudget time.Duration
+	// relayBudget bounds the TOTAL relay time for one guest query across the
+	// whole resolver fallback list; 0 means dnsUpstreamTimeout.
+	relayBudget time.Duration
 
 	requests  chan dnsRequest
 	stopCh    chan struct{}
@@ -108,6 +111,12 @@ const (
 	// unbounded number of goroutines or sockets by flooding DNS traffic.
 	dnsWorkerCount = 32
 	dnsQueueSize   = 128
+	// dnsRcodeServFail and dnsRcodeRefused are the well-formed answers that
+	// mean the upstream declined to resolve the name. While another configured
+	// resolver is still untried the relay treats them as a failure instead of
+	// returning them to the guest.
+	dnsRcodeServFail = 2
+	dnsRcodeRefused  = 5
 )
 
 // listenDNS is the UDP socket constructor. It is a package-level variable so a
@@ -253,6 +262,7 @@ func newDNSForwarder(conns []*net.UDPConn, bindAddrV6 string, dnsServers []strin
 		rewriteInflight:  make(map[string]*dnsProbeCall),
 		now:              settings.now,
 		probeBudget:      settings.probeBudget,
+		relayBudget:      settings.relayBudget,
 		requests:         make(chan dnsRequest, dnsQueueSize),
 		stopCh:           make(chan struct{}),
 		upstreams:        make(map[net.Conn]struct{}),
@@ -336,24 +346,137 @@ func (d *DNSForwarder) worker() {
 	}
 }
 
-func (d *DNSForwarder) forward(req dnsRequest) {
-	for _, server := range d.dnsServers {
-		if d.isStopping() {
-			return
-		}
-		resp, err := d.exchange(req.query, server)
-		if err != nil {
-			continue
-		}
-		if d.isStopping() {
-			return
-		}
+// dnsExchangeResult is one resolver's outcome in the hedged relay race.
+type dnsExchangeResult struct {
+	resp []byte
+	err  error
+}
 
-		// The answer is written back on the socket the query arrived on:
-		// verbatim by default, or through the ipv4-preferring AAAA rewrite
-		// when that mode is active (every failure inside the rewrite relays
-		// the upstream bytes verbatim).
-		_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, resp), req.clientAddr)
+// forward relays one guest query through the configured resolver list.
+//
+// The whole list shares ONE relay budget (dnsUpstreamTimeout by default), and
+// the resolvers are launched in a staggered race over that deadline: resolver 0
+// starts immediately, resolver i starts at its fair-share boundary
+// (start + i*budget/n), and a resolver whose predecessor failed on transport or
+// declined with SERVFAIL/REFUSED starts immediately. Every launched exchange
+// keeps the SAME total deadline, so a slow-but-inside-budget answer from the
+// first resolver is still accepted while a black-holed first resolver cannot
+// consume the guest's entire resolver budget and starve the configured
+// fallback. The first usable answer wins; SERVFAIL/REFUSED are remembered as
+// lastFailure while another resolver is untried or outstanding, and the last
+// one is still relayed once every resolver is exhausted rather than suppressed.
+func (d *DNSForwarder) forward(req dnsRequest) {
+	start := time.Now()
+	budget := d.relayBudgetValue()
+	totalDeadline := start.Add(budget)
+
+	// A per-forward context cancels every still-outstanding exchange as soon as
+	// the first usable answer is relayed, so a hedged fallback socket does not
+	// stay open until the total deadline.
+	ctx, cancel := context.WithCancel(d.stopCtx)
+	defer cancel()
+
+	serverCount := len(d.dnsServers)
+	results := make(chan dnsExchangeResult, serverCount)
+	launched := 1
+	inFlight := 1
+	go d.exchangeHedged(ctx, req.query, d.dnsServers[0], totalDeadline, results)
+
+	// The fair-share boundary of resolver i only decides when it joins the
+	// race; it does not shorten the exchange's deadline.
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer != nil && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	defer stopTimer()
+	armTimer := func() {
+		if launched >= serverCount {
+			stopTimer()
+			return
+		}
+		at := start.Add(time.Duration(launched) * budget / time.Duration(serverCount))
+		wait := time.Until(at)
+		if wait < 0 {
+			wait = 0
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+		}
+		timerC = timer.C
+	}
+	launchNext := func() {
+		if launched >= serverCount {
+			return
+		}
+		i := launched
+		launched++
+		inFlight++
+		go d.exchangeHedged(ctx, req.query, d.dnsServers[i], totalDeadline, results)
+	}
+	armTimer()
+
+	var lastFailure []byte
+	for inFlight > 0 || launched < serverCount {
+		select {
+		case <-d.stopCh:
+			return
+		case <-timerC:
+			timerC = nil
+			launchNext()
+			armTimer()
+		case result := <-results:
+			inFlight--
+			if d.isStopping() {
+				return
+			}
+			if result.err == nil {
+				if rcode, ok := dnsResponseRcode(result.resp); ok &&
+					(rcode == dnsRcodeServFail || rcode == dnsRcodeRefused) {
+					// The upstream declined to answer. Remember it for the
+					// exhausted case and consult the next configured resolver
+					// immediately instead of waiting for its boundary.
+					lastFailure = result.resp
+					if launched < serverCount {
+						launchNext()
+						armTimer()
+					}
+					continue
+				}
+
+				// The answer is written back on the socket the query arrived
+				// on: verbatim by default, or through the ipv4-preferring
+				// AAAA rewrite when that mode is active (every failure inside
+				// the rewrite relays the upstream bytes verbatim).
+				_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, result.resp), req.clientAddr)
+				return
+			}
+
+			// A transport error means this resolver cannot answer; fail over
+			// immediately if another configured resolver is still untried.
+			if launched < serverCount {
+				launchNext()
+				armTimer()
+			}
+		}
+	}
+
+	if lastFailure != nil {
+		_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, lastFailure), req.clientAddr)
 		return
 	}
 	// Every upstream server failed on transport: there is no response to
@@ -361,6 +484,36 @@ func (d *DNSForwarder) forward(req dnsRequest) {
 	// bytes, so it cannot synthesize evidence of its own). The guest sees a
 	// DNS timeout and retries, exactly as before.
 	slog.Debug("DNS query failed on every upstream server; no answer sent", "servers", d.dnsServers)
+}
+
+// exchangeHedged runs one resolver exchange for the relay race and reports its
+// outcome unless the forward already finished.
+func (d *DNSForwarder) exchangeHedged(ctx context.Context, query []byte, server string, deadline time.Time, results chan<- dnsExchangeResult) {
+	resp, err := d.exchangeUntilContext(ctx, query, server, deadline)
+	select {
+	case results <- dnsExchangeResult{resp: resp, err: err}:
+	case <-ctx.Done():
+	}
+}
+
+// relayBudgetValue is the per-query relay budget: the test-injected value when
+// set, dnsUpstreamTimeout otherwise.
+func (d *DNSForwarder) relayBudgetValue() time.Duration {
+	if d.relayBudget > 0 {
+		return d.relayBudget
+	}
+	return dnsUpstreamTimeout
+}
+
+// dnsResponseRcode reads the RCODE out of a well-formed DNS response header.
+// ok is false for a packet too short to hold a header or one without the QR
+// bit set, so an unparseable or query-shaped packet is never mistaken for a
+// declining upstream.
+func dnsResponseRcode(resp []byte) (rcode int, ok bool) {
+	if len(resp) < 12 || resp[2]&0x80 == 0 {
+		return 0, false
+	}
+	return int(resp[3] & 0x0f), true
 }
 
 func (d *DNSForwarder) exchange(query []byte, server string) ([]byte, error) {
@@ -374,10 +527,18 @@ func (d *DNSForwarder) exchange(query []byte, server string) ([]byte, error) {
 // upstream, so Close releases a probe blocked in Read, and the dial itself
 // aborts the moment the forwarder stops.
 func (d *DNSForwarder) exchangeUntil(query []byte, server string, deadline time.Time) ([]byte, error) {
+	return d.exchangeUntilContext(d.stopCtx, query, server, deadline)
+}
+
+// exchangeUntilContext is exchangeUntil under an additional parent context. The
+// relay's per-forward context cancels a hedged exchange that is still waiting
+// when another resolver already produced a usable answer; the A-existence probe
+// passes the forwarder's stop context.
+func (d *DNSForwarder) exchangeUntilContext(parent context.Context, query []byte, server string, deadline time.Time) ([]byte, error) {
 	if d.isStopping() {
 		return nil, net.ErrClosed
 	}
-	dialCtx, cancel := context.WithDeadline(d.stopCtx, deadline)
+	dialCtx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 
 	var dialer net.Dialer
@@ -391,6 +552,12 @@ func (d *DNSForwarder) exchangeUntil(query []byte, server string, deadline time.
 	}
 	defer d.untrackUpstream(upstream)
 	defer upstream.Close()
+
+	// Closing the connection when the context ends releases a Read blocked on a
+	// black-holed server without waiting for the absolute deadline; this is how
+	// an early hedge cancellation lets the forward return promptly.
+	stopCancel := context.AfterFunc(dialCtx, func() { _ = upstream.Close() })
+	defer stopCancel()
 
 	// The deadline is the probe's enforcement point: a failure to install it
 	// must surface as a transport error, not as an unbounded wait.
