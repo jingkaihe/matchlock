@@ -109,7 +109,10 @@ run = """
 #!/usr/bin/env bash
 set -e
 PARALLEL="${MATCHLOCK_ACCEPTANCE_PARALLEL:-4}"
-MATCHLOCK_BIN="$PWD/bin/matchlock" go test -tags acceptance -timeout 600s -parallel "$PARALLEL" -v ./tests/acceptance/
+# 1800s covers the walk benchmark on QEMU/TCG: per arm one cold run, one
+# discarded warmup and seven measured samples at roughly 50s each, plus boot
+# and cleanup, with both arms run sequentially.
+MATCHLOCK_BIN="$PWD/bin/matchlock" go test -tags acceptance -timeout 1800s -parallel "$PARALLEL" -v ./tests/acceptance/
 """
 
 [tasks."test:regression"]

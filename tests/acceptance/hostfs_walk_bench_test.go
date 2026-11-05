@@ -3,12 +3,15 @@
 package acceptance
 
 import (
+	"crypto/sha256"
 	"debug/elf"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,23 +30,40 @@ import (
 // the host CLI/VFS server is identical for both variants; the only difference
 // is the injected guest-init.
 //
-// This test builds the baseline guest-init from the integration base commit and
-// runs `git status --porcelain` over a ~5000-file git working tree mounted via
+// This test builds the baseline guest-init from 5e7a820 and runs
+// `git status --porcelain` over a ~5000-file git working tree mounted via
 // host_fs, once per guest-init variant. Each variant gets one cold run (to warm
-// the guest dentry/attr caches) followed by three warm runs; the best warm run
-// is compared. A fixed build more than 10% slower than the baseline fails the
-// test. `--no-optional-locks` keeps `git status` a pure metadata walk (it never
+// the guest dentry/attr caches), walkBenchWarmupRuns discarded warmup runs,
+// then walkBenchWarmRuns measured warm runs; the best measured run is compared
+// and the median is logged as evidence. A fixed build more than 10% slower than
+// the baseline fails the test on every backend, including QEMU/TCG.
+// `--no-optional-locks` keeps `git status` a pure metadata walk (it never
 // writes `.git/index.lock`), so the host tree is not mutated.
+//
+// The baseline commit must be pool-compatible: 18a1591 added the QEMU backend
+// together with the host exec-connection pool and the guest agent loop that
+// serves multiple sequential requests per connection. The older a3add95 guest
+// handles exactly one frame per connection and closes it, so on QEMU the host's
+// pooled follow-up exec hits a closing connection and hangs. 5e7a820 is the
+// direct parent of the host_fs coherence fix fba9aa6 and already contains that
+// multi-request loop, so it is pre-fix for the walk while still speaking the
+// current exec protocol.
+//
+// The ratio is enforced on every backend, including QEMU/TCG. The measurement
+// is hardened for emulation instead of gated: one discarded warmup, seven
+// measured runs, best-of-N plus median reporting, and digest/kernel/image
+// identity checks that prove each VM booted the intended runtime and image.
 //
 // The baseline commit is materialised with `git archive` and built with the
 // pinned guest toolchain flags; git/go unavailability skips the test with a
 // clear message rather than silently passing.
 
 const (
-	walkBenchBaselineCommit = "a3add95"
+	walkBenchBaselineCommit = "5e7a820"
 	walkBenchImage          = "igorhvr/bedlam-ubuntu"
 	walkBenchFileCount      = 5000
-	walkBenchWarmRuns       = 3
+	walkBenchWarmupRuns     = 1
+	walkBenchWarmRuns       = 7
 	walkBenchMaxSlowdown    = 1.10
 )
 
@@ -77,9 +97,9 @@ func walkBenchRepoRoot(t *testing.T) string {
 	return ""
 }
 
-// buildWalkBenchBaselineGuestInit materialises the integration base commit
-// (a3add95) with `git archive` and builds its guest-init with the pinned guest
-// toolchain flags. The build directory is removed in Cleanup.
+// buildWalkBenchBaselineGuestInit materialises the pool-compatible baseline
+// commit (5e7a820) with `git archive` and builds its guest-init with the pinned
+// guest toolchain flags. The build directory is removed in Cleanup.
 func buildWalkBenchBaselineGuestInit(t *testing.T, repoRoot string) string {
 	t.Helper()
 
@@ -231,6 +251,37 @@ func walkBenchFileSize(t *testing.T, p string) int64 {
 	return fi.Size()
 }
 
+// walkBenchFileDigest returns the sha256 of a host guest-init so the two arms,
+// and the binary the guest actually booted, can be compared by content instead
+// of only by file size.
+func walkBenchFileDigest(t *testing.T, p string) string {
+	t.Helper()
+	data, err := os.ReadFile(p)
+	require.NoErrorf(t, err, "read %s for digest", p)
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("sha256:%x", sum)
+}
+
+// walkBenchImageIdentity is the stable local-store identity of walkBenchImage.
+type walkBenchImageIdentity struct {
+	Tag    string `json:"tag"`
+	Digest string `json:"digest"`
+}
+
+// walkBenchResolveImage pins the image by its local-store content digest, so
+// the two sequential arms cannot silently use different image content.
+func walkBenchResolveImage(t *testing.T) walkBenchImageIdentity {
+	t.Helper()
+	stdout, stderr, code := runCLIWithTimeout(t, 30*time.Second, "image", "resolve", walkBenchImage)
+	require.Equalf(t, 0, code, "resolve walk-bench image %s failed: %s", walkBenchImage, strings.TrimSpace(stderr))
+
+	var identity walkBenchImageIdentity
+	require.NoErrorf(t, json.Unmarshal([]byte(stdout), &identity), "decode image identity: %s", stdout)
+	require.Equalf(t, walkBenchImage, identity.Tag, "resolved image tag mismatch: %s", stdout)
+	require.NotEmptyf(t, identity.Digest, "walk-bench image has no content digest: %s", stdout)
+	return identity
+}
+
 // startWalkBenchVM launches a detached VM with the host tree mounted at
 // /workspace/m as host_fs and waits for `matchlock exec` readiness. env is
 // appended to the CLI environment (used to select the baseline guest-init). The
@@ -280,19 +331,66 @@ func (vm *hostFSCoherenceVM) guestExecFusedSize(t *testing.T) int64 {
 	return size
 }
 
-// walkBenchTimings is the result of one variant's `git status --porcelain`
-// measurement: one cold run plus walkBenchWarmRuns warm runs.
-type walkBenchTimings struct {
-	cold time.Duration
-	warm []time.Duration
-	best time.Duration
+// guestExecFusedDigest returns the sha256 of the guest-fused binary the VM
+// booted with, proving by content that each arm ran its intended guest-init.
+func (vm *hostFSCoherenceVM) guestExecFusedDigest(t *testing.T) string {
+	t.Helper()
+	stdout, stderr, code := runCLIWithTimeout(
+		t,
+		30*time.Second,
+		"exec", vm.id, "--", "sha256sum", "/opt/matchlock/guest-fused",
+	)
+	require.Equalf(t, 0, code, "sha256sum /opt/matchlock/guest-fused failed: %s", strings.TrimSpace(stderr))
+	fields := strings.Fields(strings.TrimSpace(stdout))
+	require.Lenf(t, fields, 2, "unexpected sha256sum output %q", stdout)
+	return "sha256:" + fields[0]
 }
 
-// measureWalk runs one cold and three warm `git status --porcelain` runs inside
-// the guest and parses the per-run elapsed times. Timing happens inside the
-// guest (bash $EPOCHREALTIME) so `matchlock exec` overhead is not counted. The
-// command runs to completion; a timeout or a failed run fails the test rather
-// than silently skipping.
+// guestKernelRelease returns the running guest kernel release. Both arms must
+// boot the same kernel for the timing comparison to be like-for-like.
+func (vm *hostFSCoherenceVM) guestKernelRelease(t *testing.T) string {
+	t.Helper()
+	stdout, stderr, code := runCLIWithTimeout(t, 30*time.Second, "exec", vm.id, "--", "uname", "-r")
+	require.Equalf(t, 0, code, "uname -r failed: %s", strings.TrimSpace(stderr))
+	release := strings.TrimSpace(stdout)
+	require.NotEmpty(t, release, "guest kernel release is empty")
+	return release
+}
+
+// inspectImage returns the image recorded for the VM, matching the
+// `matchlock inspect` document's vm.image field.
+func (vm *hostFSCoherenceVM) inspectImage(t *testing.T) string {
+	t.Helper()
+	stdout, stderr, code := runCLIWithTimeout(t, 30*time.Second, "inspect", vm.id)
+	require.Equalf(t, 0, code, "inspect %s failed: %s", vm.id, strings.TrimSpace(stderr))
+
+	var out struct {
+		VM struct {
+			Image string `json:"image"`
+		} `json:"vm"`
+	}
+	require.NoErrorf(t, json.Unmarshal([]byte(stdout), &out), "decode inspect output: %s", stdout)
+	return out.VM.Image
+}
+
+// walkBenchTimings is the result of one variant's `git status --porcelain`
+// measurement: one cold run, walkBenchWarmupRuns discarded warmup runs and
+// walkBenchWarmRuns measured warm runs.
+type walkBenchTimings struct {
+	cold   time.Duration
+	warmup []time.Duration
+	warm   []time.Duration
+	best   time.Duration
+	median time.Duration
+}
+
+// measureWalk runs one cold, walkBenchWarmupRuns warmup and walkBenchWarmRuns
+// measured `git status --porcelain` runs inside the guest and parses the
+// per-run elapsed times. Timing happens inside the guest (bash $EPOCHREALTIME)
+// so `matchlock exec` overhead is not counted. The run counts are passed as
+// positional arguments and the guest loop is built from them, so the script can
+// never drift from the parser. The command runs to completion; a timeout or a
+// failed run fails the test rather than silently skipping.
 func (vm *hostFSCoherenceVM) measureWalk(t *testing.T) walkBenchTimings {
 	t.Helper()
 
@@ -304,7 +402,13 @@ s=$EPOCHREALTIME
 git --no-optional-locks status --porcelain >/dev/null
 e=$EPOCHREALTIME
 awk -v s="$s" -v e="$e" 'BEGIN{printf "WALK_COLD %.6f\n", e-s}'
-for i in 1 2 3; do
+for ((i=1; i<=$1; i++)); do
+  s=$EPOCHREALTIME
+  git --no-optional-locks status --porcelain >/dev/null
+  e=$EPOCHREALTIME
+  awk -v s="$s" -v e="$e" -v i="$i" 'BEGIN{printf "WALK_WARMUP %d %.6f\n", i, e-s}'
+done
+for ((i=1; i<=$2; i++)); do
   s=$EPOCHREALTIME
   git --no-optional-locks status --porcelain >/dev/null
   e=$EPOCHREALTIME
@@ -313,7 +417,8 @@ done
 echo WALK_DONE
 `
 
-	stdout, stderr, code := runCLIWithTimeout(t, 10*time.Minute, "exec", vm.id, "--", "bash", "-c", script)
+	stdout, stderr, code := runCLIWithTimeout(t, 15*time.Minute, "exec", vm.id, "--", "bash", "-c", script,
+		"walk", strconv.Itoa(walkBenchWarmupRuns), strconv.Itoa(walkBenchWarmRuns))
 	require.Equalf(t, 0, code, "walk benchmark guest exec failed (exit %d)\nstdout: %s\nstderr: %s", code, stdout, strings.TrimSpace(stderr))
 	require.Containsf(t, stdout, "WALK_DONE", "walk benchmark did not complete:\nstdout: %s\nstderr: %s", stdout, stderr)
 
@@ -327,20 +432,44 @@ echo WALK_DONE
 		case "WALK_COLD":
 			require.Len(t, fields, 2)
 			result.cold = walkBenchParseSeconds(t, fields[1])
+		case "WALK_WARMUP":
+			require.Len(t, fields, 3)
+			result.warmup = append(result.warmup, walkBenchParseSeconds(t, fields[2]))
 		case "WALK_RUN":
 			require.Len(t, fields, 3)
 			result.warm = append(result.warm, walkBenchParseSeconds(t, fields[2]))
 		}
 	}
+	require.Lenf(t, result.warmup, walkBenchWarmupRuns, "expected %d warmup runs, parsed %d from:\n%s", walkBenchWarmupRuns, len(result.warmup), stdout)
 	require.Lenf(t, result.warm, walkBenchWarmRuns, "expected %d warm runs, parsed %d from:\n%s", walkBenchWarmRuns, len(result.warm), stdout)
 
-	result.best = result.warm[0]
-	for _, d := range result.warm[1:] {
-		if d < result.best {
-			result.best = d
+	result.best = walkBenchBest(result.warm)
+	result.median = walkBenchMedian(result.warm)
+	return result
+}
+
+// walkBenchBest returns the smallest sample, preserving the pre-existing
+// best-warm-run semantics while suppressing one-sided TCG spikes.
+func walkBenchBest(samples []time.Duration) time.Duration {
+	best := samples[0]
+	for _, d := range samples[1:] {
+		if d < best {
+			best = d
 		}
 	}
-	return result
+	return best
+}
+
+// walkBenchMedian returns the median of samples without mutating the input.
+func walkBenchMedian(samples []time.Duration) time.Duration {
+	sorted := append([]time.Duration(nil), samples...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2
 }
 
 func walkBenchParseSeconds(t *testing.T, s string) time.Duration {
@@ -367,31 +496,57 @@ func TestHostFSWalkBenchmark(t *testing.T) {
 	baselineSize := walkBenchFileSize(t, baselineGuestInit)
 	fixedSize := walkBenchFileSize(t, fixedGuestInit)
 	require.NotEqualf(t, baselineSize, fixedSize, "baseline and fixed guest-init are the same size; the differential would be meaningless")
+	baselineDigest := walkBenchFileDigest(t, baselineGuestInit)
+	fixedDigest := walkBenchFileDigest(t, fixedGuestInit)
+	require.NotEqualf(t, baselineDigest, fixedDigest, "baseline and fixed guest-init have the same content digest; the differential would be meaningless")
+
+	imageBefore := walkBenchResolveImage(t)
 
 	// Run the two variants sequentially over the same host tree. The baseline
 	// VM is removed before the fixed VM boots so only one heavy VM is live.
 	baselineVM := startWalkBenchVM(t, hostDir, walkBenchImage, []string{"MATCHLOCK_GUEST_INIT=" + baselineGuestInit})
+	require.Equalf(t, walkBenchImage, baselineVM.inspectImage(t),
+		"baseline VM did not record image %s", walkBenchImage)
 	require.Equalf(t, baselineSize, baselineVM.guestExecFusedSize(t),
 		"baseline VM did not boot the baseline guest-init (expected %d bytes)", baselineSize)
+	require.Equalf(t, baselineDigest, baselineVM.guestExecFusedDigest(t),
+		"baseline VM did not boot the baseline guest-init (expected digest %s)", baselineDigest)
+	baselineKernel := baselineVM.guestKernelRelease(t)
 	baseline := baselineVM.measureWalk(t)
 	hostFSCoherenceRemoveVM(t, baselineVM.id)
+
+	imageAfterBaseline := walkBenchResolveImage(t)
+	require.Equalf(t, imageBefore.Digest, imageAfterBaseline.Digest,
+		"walk-bench image digest changed between arms: before=%s after-baseline=%s", imageBefore.Digest, imageAfterBaseline.Digest)
 
 	// Point the fixed VM explicitly at the resolved fixed guest-init so an
 	// ambient MATCHLOCK_GUEST_INIT cannot make the differential meaningless.
 	fixedVM := startWalkBenchVM(t, hostDir, walkBenchImage, []string{"MATCHLOCK_GUEST_INIT=" + fixedGuestInit})
+	require.Equalf(t, walkBenchImage, fixedVM.inspectImage(t),
+		"fixed VM did not record image %s", walkBenchImage)
 	require.Equalf(t, fixedSize, fixedVM.guestExecFusedSize(t),
 		"fixed VM did not boot the fixed guest-init (expected %d bytes)", fixedSize)
+	require.Equalf(t, fixedDigest, fixedVM.guestExecFusedDigest(t),
+		"fixed VM did not boot the fixed guest-init (expected digest %s)", fixedDigest)
+	fixedKernel := fixedVM.guestKernelRelease(t)
+	require.Equalf(t, baselineKernel, fixedKernel, "baseline and fixed VMs booted different kernels")
 	fixed := fixedVM.measureWalk(t)
 
-	t.Logf("walk benchmark baseline: cold=%s warm=%v best=%s", baseline.cold, baseline.warm, baseline.best)
-	t.Logf("walk benchmark fixed:    cold=%s warm=%v best=%s", fixed.cold, fixed.warm, fixed.best)
+	t.Logf("walk benchmark identity: image=%s digest=%s kernel=%s baseline guest-init=%d bytes %s fixed guest-init=%d bytes %s",
+		imageBefore.Tag, imageBefore.Digest, baselineKernel, baselineSize, baselineDigest, fixedSize, fixedDigest)
+	t.Logf("walk benchmark baseline: cold=%s warmup=%v samples=%d warm=%v best=%s median=%s",
+		baseline.cold, baseline.warmup, len(baseline.warm), baseline.warm, baseline.best, baseline.median)
+	t.Logf("walk benchmark fixed:    cold=%s warmup=%v samples=%d warm=%v best=%s median=%s",
+		fixed.cold, fixed.warmup, len(fixed.warm), fixed.warm, fixed.best, fixed.median)
 
 	ratio := float64(fixed.best) / float64(baseline.best)
+	medianRatio := float64(fixed.median) / float64(baseline.median)
 	limit := time.Duration(float64(baseline.best) * walkBenchMaxSlowdown)
-	t.Logf("walk benchmark: fixed best=%s baseline best=%s ratio=%.3f limit=%s (%.0f%%)",
-		fixed.best, baseline.best, ratio, limit, walkBenchMaxSlowdown*100)
+	t.Logf("walk benchmark: fixed best=%s baseline best=%s best_ratio=%.3f; fixed median=%s baseline median=%s median_ratio=%.3f; limit=%s (%.0f%%)",
+		fixed.best, baseline.best, ratio, fixed.median, baseline.median, medianRatio, limit, walkBenchMaxSlowdown*100)
 
 	require.Greaterf(t, baseline.best, time.Duration(0), "baseline walk timing was zero")
+
 	require.LessOrEqualf(t, fixed.best, limit,
 		"fixed guest-init walk is more than %.0f%% slower than baseline: fixed=%s baseline=%s ratio=%.3f",
 		(walkBenchMaxSlowdown-1)*100, fixed.best, baseline.best, ratio)

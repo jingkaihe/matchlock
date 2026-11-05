@@ -6,6 +6,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,6 +109,23 @@ func TestVFSInterceptionAfterCallbackSuppressesRecursion(t *testing.T) {
 	t.Parallel()
 
 	var hookRuns atomic.Int32
+	var hookState struct {
+		sync.Mutex
+		err      error
+		duration time.Duration
+	}
+	recordHook := func(err error, duration time.Duration) {
+		hookState.Lock()
+		hookState.err = err
+		hookState.duration = duration
+		hookState.Unlock()
+	}
+	snapshotHook := func() (error, time.Duration) {
+		hookState.Lock()
+		defer hookState.Unlock()
+		return hookState.err, hookState.duration
+	}
+
 	var clientRef *sdk.Client
 
 	client := launchWithBuilder(t,
@@ -121,10 +139,12 @@ func TestVFSInterceptionAfterCallbackSuppressesRecursion(t *testing.T) {
 					TimeoutMS: 2000,
 					Hook: func(ctx context.Context, _ sdk.VFSHookEvent) error {
 						hookRuns.Add(1)
-						if clientRef == nil {
-							return nil
+						start := time.Now()
+						var err error
+						if clientRef != nil {
+							_, err = clientRef.Exec(ctx, "echo callback > /workspace/callback.log")
 						}
-						_, err := clientRef.Exec(ctx, "echo callback > /workspace/callback.log")
+						recordHook(err, time.Since(start))
 						return err
 					},
 				},
@@ -139,15 +159,31 @@ func TestVFSInterceptionAfterCallbackSuppressesRecursion(t *testing.T) {
 	err = client.WriteFile(context.Background(), "/workspace/trigger.txt", []byte("trigger"))
 	require.NoError(t, err, "write trigger")
 
-	require.Eventually(t, func() bool {
-		return hookRuns.Load() >= 1
-	}, 5*time.Second, 100*time.Millisecond, "callback should run")
+	// The after-write hook runs asynchronously and performs a nested guest
+	// exec, so the file appears long after WriteFile returns (~1.5s measured
+	// under QEMU/TCG). Poll for the file instead of assuming a fixed delay; a
+	// fixed 300ms sleep reads ENOENT and misreports it as a hook failure.
+	const callbackTimeout = 15 * time.Second
+	deadline := time.Now().Add(callbackTimeout)
+	var lastReadErr error
+	var data []byte
+	for {
+		data, lastReadErr = client.ReadFile(context.Background(), "/workspace/callback.log")
+		if lastReadErr == nil && strings.Contains(string(data), "callback") {
+			break
+		}
+		if time.Now().After(deadline) {
+			hookErr, hookDuration := snapshotHook()
+			require.Failf(t, "callback log should exist",
+				"waited %s for /workspace/callback.log: last read error=%v, hook runs=%d, hook error=%v, hook elapsed=%s",
+				callbackTimeout, lastReadErr, hookRuns.Load(), hookErr, hookDuration)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
-	time.Sleep(300 * time.Millisecond)
-	assert.Equal(t, int32(1), hookRuns.Load(), "recursive callback events should be suppressed")
-
-	data, err := client.ReadFile(context.Background(), "/workspace/callback.log")
-	require.NoError(t, err, "callback log should exist")
+	hookErr, hookDuration := snapshotHook()
+	assert.Equal(t, int32(1), hookRuns.Load(),
+		"recursive callback events should be suppressed (hook error=%v, hook elapsed=%s)", hookErr, hookDuration)
 	assert.Contains(t, string(data), "callback")
 }
 
