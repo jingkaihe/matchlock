@@ -112,7 +112,7 @@ func executeLog(ctx context.Context, opts logRunOptions, vmID string) error {
 		return errx.With(ErrVMNotFound, " %s: %w", vmID, err)
 	}
 
-	consolePath := opts.manager.LogPath(vmID)
+	consolePath := opts.manager.ConsoleLogPath(vmID)
 	eventsPath := opts.manager.EventsPath(vmID)
 
 	var err error

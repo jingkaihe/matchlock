@@ -592,7 +592,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	if command != "" {
-		logWriter, err := openVMLogAppender(stateMgr.LogPath(sb.ID()))
+		logWriter, err := openVMLogAppender(stateMgr.ConsoleLogPath(sb.ID()))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to open VM log: %v\n", err)
 		}

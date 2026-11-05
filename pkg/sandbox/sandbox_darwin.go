@@ -105,7 +105,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	}
 
 	stateMgr := state.NewManager()
-	if err := stateMgr.Register(id, config); err != nil {
+	if err := stateMgr.RegisterWithBackend(id, config, "virtualization.framework"); err != nil {
 		return nil, errx.Wrap(ErrRegisterState, err)
 	}
 	// Any create failure before the backend machine exists must not leave a

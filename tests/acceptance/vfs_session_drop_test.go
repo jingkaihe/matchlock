@@ -79,7 +79,9 @@ func TestVFSDropSessionObservability(t *testing.T) {
 
 	stateMgr := state.NewManager()
 	hostEventsPath := filepath.Join(stateMgr.Dir(vmID), "logs", "events.jsonl")
-	guestLogPath := stateMgr.LogPath(vmID)
+	// Read exactly the console the operator gets from `matchlock log`: the
+	// state resolver picks QEMU's <id>-serial.log from the persisted backend.
+	guestLogPath := stateMgr.ConsoleLogPath(vmID)
 
 	// The deterministic trigger: close the host side of the dropped mount's
 	// session on purpose. This is the only behavioural input of the test.

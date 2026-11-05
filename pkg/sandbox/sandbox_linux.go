@@ -256,7 +256,21 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	noNetwork := config.Network != nil && config.Network.NoNetwork
 
 	stateMgr := state.NewManager()
-	if err := stateMgr.Register(id, config); err != nil {
+
+	// Choose the VM backend before recording the VM so the registry row and the
+	// lifecycle record carry the same backend label. Prefer the KVM-accelerated
+	// Firecracker backend and fall back to QEMU TCG only when KVM is definitively
+	// unavailable.
+	backendKind, selectionErr := selectBackendKind(checkKVMAvailability(), qemuFallbackAvailable)
+	if selectionErr != nil {
+		return nil, errx.Wrap(ErrCreateVM, selectionErr)
+	}
+	// Validate backend constraints before provisioning networking or injecting
+	// certificates so unsupported configurations fail without resource side effects.
+	if err := validateBackendConstraints(backendKind, config); err != nil {
+		return nil, errx.Wrap(ErrCreateVM, err)
+	}
+	if err := stateMgr.RegisterWithBackend(id, config, backendKind.String()); err != nil {
 		return nil, errx.Wrap(ErrRegisterState, err)
 	}
 	// Any create failure before the backend machine exists must not leave a
@@ -268,18 +282,6 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	defer func() { retErr = rollback.run(retErr) }()
 	lifecycleStore := lifecycle.NewStore(stateMgr.Dir(id))
 
-	// Choose the VM backend before initializing the lifecycle record so its
-	// backend label is accurate. Prefer the KVM-accelerated Firecracker backend
-	// and fall back to QEMU TCG only when KVM is definitively unavailable.
-	backendKind, selectionErr := selectBackendKind(checkKVMAvailability(), qemuFallbackAvailable)
-	if selectionErr != nil {
-		return nil, errx.Wrap(ErrCreateVM, selectionErr)
-	}
-	// Validate backend constraints before provisioning networking or injecting
-	// certificates so unsupported configurations fail without resource side effects.
-	if err := validateBackendConstraints(backendKind, config); err != nil {
-		return nil, errx.Wrap(ErrCreateVM, err)
-	}
 	if err := lifecycleStore.Init(id, backendKind.String(), stateMgr.Dir(id)); err != nil {
 		return nil, errx.Wrap(ErrLifecycleInit, err)
 	}

@@ -175,7 +175,7 @@ func NewHandler(factory VMFactory, stdin io.Reader, stdout io.Writer, opts ...Ha
 		execPipes: make(map[uint64]chan execInputChunk),
 		execTTYs:  make(map[uint64]execTTYSession),
 		logPathForVM: func(vmID string) string {
-			return state.NewManager().LogPath(vmID)
+			return state.NewManager().ConsoleLogPath(vmID)
 		},
 	}
 	for _, opt := range opts {
@@ -591,7 +591,7 @@ func startImageEntrypoint(
 
 	command := api.ShellQuoteArgs(commandArgs)
 	entryCtx, cancel := context.WithCancel(context.Background())
-	logWriter, err := openVMLogAppender(state.NewManager().LogPath(vm.ID()))
+	logWriter, err := openVMLogAppender(state.NewManager().ConsoleLogPath(vm.ID()))
 	if err != nil {
 		logWriter = nil
 	}

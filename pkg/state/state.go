@@ -54,7 +54,18 @@ func (m *Manager) ready() error {
 	return nil
 }
 
+// Register records a VM in the registry without a backend label. It is kept for
+// callers that predate backend-aware console resolution; RegisterWithBackend is
+// the product path.
 func (m *Manager) Register(id string, config interface{}) error {
+	return m.RegisterWithBackend(id, config, "")
+}
+
+// RegisterWithBackend records a VM together with the backend selected for it.
+// The backend is persisted so console readers can resolve the guest log for a
+// stopped VM without consulting MATCHLOCK_BACKEND or a live process. An upsert
+// never replaces an already recorded backend with the empty legacy value.
+func (m *Manager) RegisterWithBackend(id string, config interface{}, backend string) error {
 	if err := m.ready(); err != nil {
 		return err
 	}
@@ -79,14 +90,15 @@ func (m *Manager) Register(id string, config interface{}) error {
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = m.db.Exec(
-		`INSERT INTO vms (id, pid, status, image, config_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO vms (id, pid, status, image, config_json, created_at, updated_at, backend)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   pid = excluded.pid,
 		   status = excluded.status,
 		   image = excluded.image,
 		   config_json = excluded.config_json,
-		   updated_at = excluded.updated_at`,
+		   updated_at = excluded.updated_at,
+		   backend = CASE WHEN excluded.backend = '' THEN vms.backend ELSE excluded.backend END`,
 		id,
 		os.Getpid(),
 		"running",
@@ -94,6 +106,7 @@ func (m *Manager) Register(id string, config interface{}) error {
 		configJSON,
 		now,
 		now,
+		backend,
 	)
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -293,8 +306,38 @@ func (m *Manager) isProcessRunning(pid int) bool {
 	return process.Signal(syscall.Signal(0)) == nil
 }
 
+// LogPath returns the path of the unsplit VM log. Firecracker and
+// Virtualization.framework attach the guest console here; QEMU uses it only for
+// its -D debug log.
 func (m *Manager) LogPath(id string) string {
 	return filepath.Join(m.baseDir, id, "logs", "vm.log")
+}
+
+// ConsoleLogPath returns the path of the guest console log for a VM. QEMU
+// writes the guest serial output to <id>-serial.log and keeps logs/vm.log as
+// its (usually empty) -D debug log, so the persisted backend decides which file
+// a console reader must show. Resolution is record-based, so a stopped VM
+// resolves the same way as a running one; rows written before the backend
+// column existed (empty value) and unknown backends fall back to LogPath.
+func (m *Manager) ConsoleLogPath(id string) string {
+	if m.recordedBackend(id) == "qemu" {
+		return filepath.Join(m.baseDir, id, "logs", id+"-serial.log")
+	}
+	return m.LogPath(id)
+}
+
+// recordedBackend returns the backend persisted by RegisterWithBackend. A
+// missing row, a pre-backend legacy row, or an unavailable database all yield
+// the empty string, which keeps console resolution on the historical path.
+func (m *Manager) recordedBackend(id string) string {
+	if err := m.ready(); err != nil {
+		return ""
+	}
+	var backend string
+	if err := m.db.QueryRow(`SELECT backend FROM vms WHERE id = ?`, id).Scan(&backend); err != nil {
+		return ""
+	}
+	return backend
 }
 
 // EventsPath returns the path of the host structured event timeline for a VM.

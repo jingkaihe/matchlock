@@ -12,21 +12,21 @@ import (
 
 const logFollowPollInterval = 100 * time.Millisecond
 
-// ReadLog returns the current contents of a VM log.
+// ReadLog returns the current contents of a VM's guest console log.
 func (m *Manager) ReadLog(id string) ([]byte, error) {
 	if _, err := m.Get(id); err != nil {
 		return nil, err
 	}
-	return ReadLogFile(m.LogPath(id))
+	return ReadLogFile(m.ConsoleLogPath(id))
 }
 
-// StreamLog writes the current VM log to w and, when follow is true, continues
-// streaming appended data until ctx is cancelled.
+// StreamLog writes the current contents of a VM's guest console log to w and,
+// when follow is true, continues streaming appended data until ctx is cancelled.
 func (m *Manager) StreamLog(ctx context.Context, id string, w io.Writer, follow bool) error {
 	if _, err := m.Get(id); err != nil {
 		return err
 	}
-	return CopyLogFile(ctx, m.LogPath(id), w, follow)
+	return CopyLogFile(ctx, m.ConsoleLogPath(id), w, follow)
 }
 
 // ReadLogFile returns the current contents of path.

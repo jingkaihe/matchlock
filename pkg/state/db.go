@@ -72,5 +72,16 @@ ALTER TABLE subnet_allocations ADD COLUMN guest_ip6 TEXT NOT NULL DEFAULT '';
 ALTER TABLE subnet_allocations ADD COLUMN subnet6 TEXT NOT NULL DEFAULT '';
 `,
 		},
+		{
+			// The selected VM backend lets log readers resolve the guest console
+			// for stopped VMs without probing the current environment: QEMU
+			// writes it to <id>-serial.log while every other backend (and every
+			// legacy row, which keeps the '' default) uses logs/vm.log.
+			Version: 4,
+			Name:    "add_vms_backend",
+			SQL: `
+ALTER TABLE vms ADD COLUMN backend TEXT NOT NULL DEFAULT '';
+`,
+		},
 	}
 }

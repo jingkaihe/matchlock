@@ -48,6 +48,21 @@ func newLogFixture(t *testing.T) (*state.Manager, string) {
 	return mgr, logTestVMID
 }
 
+// newLogFixtureWithBackend is newLogFixture plus a persisted backend, which is
+// what decides whether the console is vm.log or QEMU's <id>-serial.log.
+func newLogFixtureWithBackend(t *testing.T, backend string) (*state.Manager, string) {
+	t.Helper()
+
+	mgr := state.NewManagerWithDir(t.TempDir())
+	require.NoError(t, mgr.RegisterWithBackend(logTestVMID, map[string]string{"image": "alpine:latest"}, backend))
+	require.NoError(t, os.MkdirAll(filepath.Join(mgr.Dir(logTestVMID), "logs"), 0o755))
+	return mgr, logTestVMID
+}
+
+func qemuSerialLogPath(mgr *state.Manager, vmID string) string {
+	return filepath.Join(mgr.Dir(vmID), "logs", vmID+"-serial.log")
+}
+
 func writeLogFixtureFile(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
@@ -137,6 +152,43 @@ func TestLogSourceConsoleIsByteIdentical(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, console, out, "source %q must not alter console output", source)
 	}
+}
+
+// TestLogSourceConsoleReadsQEMUSerialLog is the CLI regression for the reported
+// defect: on QEMU the guest console is <id>-serial.log while logs/vm.log holds
+// only the -D debug log, so --source=console must print the serial file and
+// --source=all must merge it, not the empty debug log.
+func TestLogSourceConsoleReadsQEMUSerialLog(t *testing.T) {
+	t.Parallel()
+
+	mgr, vmID := newLogFixtureWithBackend(t, "qemu")
+	console := "Linux version 6.19.8\n[    0.000000] Command line: ...\n"
+	writeLogFixtureFile(t, qemuSerialLogPath(mgr, vmID), console)
+	writeLogFixtureFile(t, mgr.LogPath(vmID), "qemu debug output only\n")
+	writeLogFixtureFile(t, mgr.EventsPath(vmID), "{\"ts\":\"2026-10-28T00:00:01Z\",\"event\":\"session_lost\"}\n")
+
+	consoleOut, err := runLogFixture(t, mgr, vmID, logSourceConsole, false)
+	require.NoError(t, err)
+	assert.Equal(t, console, consoleOut, "--source=console must print the QEMU guest console")
+
+	allOut, err := runLogFixture(t, mgr, vmID, logSourceAll, false)
+	require.NoError(t, err)
+	assert.Contains(t, allOut, "Linux version", "--source=all must include the QEMU guest console")
+	assert.NotContains(t, allOut, "qemu debug output only", "--source=all must not print QEMU's -D debug log")
+}
+
+// TestLogSourceLegacyRowStillReadsVMLog keeps the additive fallback pinned: a VM
+// recorded before backends were persisted must keep printing logs/vm.log.
+func TestLogSourceLegacyRowStillReadsVMLog(t *testing.T) {
+	t.Parallel()
+
+	mgr, vmID := newLogFixture(t)
+	console := "legacy boot line\n"
+	writeLogFixtureFile(t, mgr.LogPath(vmID), console)
+
+	out, err := runLogFixture(t, mgr, vmID, logSourceConsole, false)
+	require.NoError(t, err)
+	assert.Equal(t, console, out)
 }
 
 func TestLogSourceEventsPrintsRecords(t *testing.T) {
