@@ -76,6 +76,29 @@ func newTestListenerFD(t *testing.T) func(uint32) (int, error) {
 	return func(uint32) (int, error) { return fds[0], nil }
 }
 
+// newTestListenerPipeFD returns a fresh raw pipe read end for a fake vsock
+// listener, with the write end closed by test cleanup. Unlike an os.Pipe read
+// end, the returned descriptor is not backed by an *os.File and therefore has
+// no runtime finalizer.
+//
+// The ownership contract matters: listenFn's caller (serveReady /
+// serveExecWithListener) takes ownership and closes the descriptor with
+// syscall.Close. If the fixture leaked an *os.File instead, its finalizer would
+// later close the same descriptor number again after the kernel had reused it
+// for an unrelated file or socket, corrupting whichever test happened to be
+// running. Each call allocates a new pipe because runServices binds two
+// listeners.
+func newTestListenerPipeFD(t *testing.T) (int, error) {
+	t.Helper()
+
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		return -1, err
+	}
+	t.Cleanup(func() { _ = syscall.Close(fds[1]) })
+	return fds[0], nil
+}
+
 // onceAcceptFn accepts exactly one pre-seeded fd and blocks subsequent calls
 // until stop is closed, so an accept loop can be stopped deterministically.
 func onceAcceptFn(fd int, stop <-chan struct{}) func(int) (int, error) {

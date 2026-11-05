@@ -4,9 +4,13 @@ package guestagent
 
 import (
 	"os"
+	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestRunServicesBindsExecBeforeReady verifies the invariant that prevents an
@@ -31,12 +35,7 @@ func TestRunServicesBindsExecBeforeReady(t *testing.T) {
 		if port == VsockPortExec {
 			close(execBound)
 		}
-		r, w, err := os.Pipe()
-		if err != nil {
-			return -1, err
-		}
-		_ = w.Close()
-		return int(r.Fd()), nil
+		return newTestListenerPipeFD(t)
 	}
 
 	// acceptFn fails immediately so neither accept loop blocks; the injected stop
@@ -85,18 +84,13 @@ func TestRunServicesReadySignalsOnlyAfterExecBind(t *testing.T) {
 	stop := make(chan struct{})
 
 	listenFn := func(port uint32) (int, error) {
-		r, w, err := os.Pipe()
-		if err != nil {
-			return -1, err
-		}
-		_ = w.Close()
 		mu.Lock()
 		order = append(order, port)
 		mu.Unlock()
 		if port == VsockPortReady {
 			close(readyBound)
 		}
-		return int(r.Fd()), nil
+		return newTestListenerPipeFD(t)
 	}
 
 	readyFn := func(lf func(uint32) (int, error), af func(int) (int, error), st <-chan struct{}) {
@@ -127,5 +121,38 @@ func TestRunServicesReadySignalsOnlyAfterExecBind(t *testing.T) {
 	}
 	if got[0] != VsockPortExec || got[1] != VsockPortReady {
 		t.Fatalf("bind order = %v, want [%d %d] (exec first)", got, VsockPortExec, VsockPortReady)
+	}
+}
+
+// TestListenerFixtureDoesNotDoubleCloseReusedFD guards the fake-listener
+// ownership contract. Production closes the descriptor returned by listenFn
+// with syscall.Close, so the fixture must hand over a raw descriptor with no
+// *os.File finalizer attached. Otherwise the finalizer later closes the same
+// descriptor number after the kernel reused it for an unrelated file — the
+// process-wide EBADF flake this package used to see.
+func TestListenerFixtureDoesNotDoubleCloseReusedFD(t *testing.T) {
+	const iterations = 64
+	for i := 0; i < iterations; i++ {
+		fd, err := newTestListenerPipeFD(t)
+		require.NoError(t, err)
+
+		// Simulate production taking ownership: serveReady and
+		// serveExecWithListener close the listener directly.
+		require.NoError(t, syscall.Close(fd))
+
+		// Reuse the just-freed descriptor number for an ordinary file. If the
+		// fixture leaked an *os.File, its finalizer now targets this file.
+		reused, err := os.CreateTemp(t.TempDir(), "reused-fd")
+		require.NoError(t, err)
+
+		// Push the runtime to run finalizers for any leaked fixture objects.
+		runtime.GC()
+		runtime.Gosched()
+
+		if got := int(reused.Fd()); got == fd {
+			_, err := reused.WriteString("descriptor must remain valid")
+			require.NoError(t, err, "fixture descriptor %d was closed again after reuse", fd)
+		}
+		require.NoError(t, reused.Close())
 	}
 }
