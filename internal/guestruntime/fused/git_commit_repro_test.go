@@ -4,11 +4,13 @@ package guestfused
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,27 +115,76 @@ func TestFuseMount_GitCommitWriteThrough(t *testing.T) {
 	}()
 
 	// --- Real git write-through through the mount ---
-	// Create a new file (create+write+release), like `echo x > new.txt`.
-	require.NoError(t, os.WriteFile(filepath.Join(mnt, "new.txt"), []byte("git commit payload\n"), 0644))
+	// Bounded repetition with explicit GC pressure: each iteration performs the
+	// original write/add/commit/read-back/host-check/stat sequence. runGitIn
+	// keeps git's pre-exec working directory on the host and targets the mount
+	// with `git -C`, so the child's chdir happens after exec instead of inside
+	// this process's FUSE request path during the vfork window. The first
+	// iteration keeps the original new.txt names, payload and commit message.
+	const iterations = 20
+	for i := 0; i < iterations; i++ {
+		name := "new.txt"
+		payload := "git commit payload\n"
+		commitMsg := "fuse commit"
+		if i > 0 {
+			name = fmt.Sprintf("new-%02d.txt", i)
+			payload = fmt.Sprintf("git commit payload %02d\n", i)
+			commitMsg = fmt.Sprintf("fuse commit %02d", i)
+		}
 
-	// git add -- publish the blob (hash-object -w uses the link+unlink pattern).
-	runGitIn(t, mnt, "add", "new.txt")
+		// Create a new file (create+write+release), like `echo x > new.txt`.
+		require.NoError(t, os.WriteFile(filepath.Join(mnt, name), []byte(payload), 0644))
 
-	// git commit -- write-tree must read the blob back.
-	runGitIn(t, mnt, "commit", "-q", "-m", "fuse commit")
+		// Force a collection so the next process creation contends with GC, the
+		// condition that used to deadlock the pre-exec chdir.
+		runtime.GC()
 
-	// The committed blob must be readable back through the mount...
-	blobOut := runGitIn(t, mnt, "cat-file", "-p", "HEAD:new.txt")
-	assert.Equal(t, "git commit payload\n", blobOut)
+		// git add -- publish the blob (hash-object -w uses the link+unlink pattern).
+		runGitIn(t, mnt, "add", name)
 
-	// ...and must be present on the host filesystem (write-through).
-	hostBlob := runGitIn(t, repo, "cat-file", "-p", "HEAD:new.txt")
-	assert.Equal(t, "git commit payload\n", hostBlob)
+		// git commit -- write-tree must read the blob back.
+		runGitIn(t, mnt, "commit", "-q", "-m", commitMsg)
 
-	// A fresh guest-side stat must succeed (not the '-?????????' symptom).
-	fi, err := os.Stat(filepath.Join(mnt, "new.txt"))
+		// The committed blob must be readable back through the mount...
+		blobOut := runGitIn(t, mnt, "cat-file", "-p", "HEAD:"+name)
+		assert.Equal(t, payload, blobOut)
+
+		// ...and must be present on the host filesystem (write-through).
+		hostBlob := runGitIn(t, repo, "cat-file", "-p", "HEAD:"+name)
+		assert.Equal(t, payload, hostBlob)
+
+		// A fresh guest-side stat must succeed (not the '-?????????' symptom).
+		fi, err := os.Stat(filepath.Join(mnt, name))
+		require.NoError(t, err)
+		assert.True(t, fi.Mode().IsRegular())
+	}
+}
+
+// TestNewGitCmdKeepsPreExecCwdOutsideRepo is the construction-level guard for
+// the write-through deadlock: a git child must never receive the mount (or a
+// path beneath it) as its pre-exec working directory. A plain temp directory
+// stands in for the FUSE mount, so this guard runs without /dev/fuse.
+func TestNewGitCmdKeepsPreExecCwdOutsideRepo(t *testing.T) {
+	standInMount := t.TempDir()
+	cmd := newGitCmd(context.Background(), t, standInMount, "add", "new.txt")
+
+	require.Equal(t, []string{"git", "-C", standInMount, "add", "new.txt"}, cmd.Args)
+	require.NotEmpty(t, cmd.Dir)
+	rel, err := filepath.Rel(standInMount, cmd.Dir)
 	require.NoError(t, err)
-	assert.True(t, fi.Mode().IsRegular())
+	assert.True(t, rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)),
+		"git pre-exec cwd %q must be outside repository/mount %q (rel=%q)", cmd.Dir, standInMount, rel)
+
+	// The builder must also refuse an explicitly supplied launcher directory
+	// that is the repository itself or below it.
+	_, err = gitCmdFromDir(context.Background(), standInMount, standInMount, "status")
+	require.Error(t, err)
+	_, err = gitCmdFromDir(context.Background(), filepath.Join(standInMount, "child"), standInMount, "status")
+	require.Error(t, err)
+
+	outside, err := gitCmdFromDir(context.Background(), t.TempDir(), standInMount, "status")
+	require.NoError(t, err)
+	require.Equal(t, []string{"git", "-C", standInMount, "status"}, outside.Args)
 }
 
 // TestFuseMount_HardLinkThenUnlinkRead locks the exact go-fuse node-path fix
@@ -372,9 +423,39 @@ func runGitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
+	cmd := newGitCmd(ctx, t, dir, args...)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %v in %s failed: %s", args, dir, string(out))
 	return string(out)
+}
+
+// newGitCmd builds a git command that targets repoDir through git's own -C
+// option while the child's pre-exec working directory stays on an ordinary
+// host filesystem. fork/exec performs chdir(cmd.Dir) in the child before exec;
+// pointing that at a FUSE mount this same process serves can deadlock process
+// creation against the VFS handler (see TestFuseMount_GitCommitWriteThrough).
+// git changes directory after exec via -C, so the pre-exec path never enters
+// the self-served mount.
+func newGitCmd(ctx context.Context, t *testing.T, repoDir string, args ...string) *exec.Cmd {
+	t.Helper()
+	cmd, err := gitCmdFromDir(ctx, t.TempDir(), repoDir, args...)
+	require.NoError(t, err)
+	return cmd
+}
+
+// gitCmdFromDir is the construction-level seam used by newGitCmd and its guard
+// test. It refuses a launcher working directory that is repoDir or inside it,
+// because the child would then perform its pre-exec chdir on the mount before
+// git's -C is processed.
+func gitCmdFromDir(ctx context.Context, launcherDir, repoDir string, args ...string) (*exec.Cmd, error) {
+	rel, err := filepath.Rel(repoDir, launcherDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve git pre-exec cwd %q relative to repository %q: %v", launcherDir, repoDir, err)
+	}
+	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return nil, fmt.Errorf("refusing git pre-exec cwd %q inside repository/mount %q: the child would chdir into a mount this process serves before exec", launcherDir, repoDir)
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd.Dir = launcherDir
+	return cmd, nil
 }
