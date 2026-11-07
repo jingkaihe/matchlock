@@ -93,11 +93,28 @@ type dnsForwarderSettings struct {
 }
 
 const (
+	// dnsRewriteProbeCeiling is the fixed, small ceiling on the extra delay
+	// optional IPv4-preference work may add to a lookup. It must fit inside a
+	// typical guest resolver deadline even when the relay answer arrives late
+	// in the forwarder's own budget, while still leaving a healthy secondary
+	// enough time to answer the probe. 750ms fits a secondary that answers in
+	// a few hundred milliseconds and stays comfortably below a 5s client
+	// deadline once the relay has consumed its share.
+	dnsRewriteProbeCeiling = 750 * time.Millisecond
+	// dnsRewriteDeliveryHeadroom is reserved out of the relay budget for
+	// delivering the answer the relay ALREADY holds. The forwarder's clock
+	// starts when its worker dequeues the query, after the client's clock has
+	// already been running, and the final write takes time too. Optional
+	// preference work may only consume budget beyond this headroom, so a relay
+	// finishing near its deadline relays verbatim instead of starting a probe.
+	dnsRewriteDeliveryHeadroom = 1 * time.Second
 	// dnsProbeBudget bounds the TOTAL time an A-existence probe may spend,
 	// over the whole resolver fallback list: one absolute deadline covers
 	// every dial and every socket wait, so a black-holed first resolver
-	// cannot multiply the wait.
-	dnsProbeBudget = 2500 * time.Millisecond
+	// cannot multiply the wait. The production default is exactly the fixed
+	// rewrite delay ceiling; tests may still inject a different budget
+	// through dnsForwarderSettings.probeBudget.
+	dnsProbeBudget = dnsRewriteProbeCeiling
 	// dnsRewriteMaxTTL clamps only the upper bound of a cached A-existence
 	// verdict; a record TTL of 0 stays 0 and is never cached.
 	dnsRewriteMaxTTL = 300 * time.Second
@@ -662,7 +679,12 @@ func upstreamAAAAWarrantsSynthesis(resp []byte, q dnsAAAAQuery) (bool, string) {
 // A-existence probe says the name has an A record — a synthesized NODATA
 // response, so the guest prefers IPv4. Every failure path fails safe to the
 // verbatim relay.
-func (d *DNSForwarder) maybeRewriteAAAA(query, upstreamResp []byte) []byte {
+//
+// preferredServer is the resolver that supplied upstreamResp; it is probed
+// first. probeDeadline is the ABSOLUTE end of this query's optional-work
+// allowance (already capped by the relay budget), so no fresh probe budget is
+// started here.
+func (d *DNSForwarder) maybeRewriteAAAA(query, upstreamResp []byte, preferredServer string, probeDeadline time.Time) []byte {
 	if d.mode != dnsForwardModeIPv4Prefer {
 		return upstreamResp
 	}
@@ -693,7 +715,7 @@ func (d *DNSForwarder) maybeRewriteAAAA(query, upstreamResp []byte) []byte {
 		return upstreamResp
 	}
 
-	outcome := d.probeAEvidence(parsed.question)
+	outcome := d.probeAEvidence(parsed.question, preferredServer, probeDeadline)
 	if outcome.evidence != dnsProbeAExists {
 		if outcome.evidence == dnsProbeUnknown {
 			slog.Debug("A probe unresolved; relaying AAAA verbatim", "name", qname, "reason", outcome.reason)
@@ -713,7 +735,11 @@ func (d *DNSForwarder) maybeRewriteAAAA(query, upstreamResp []byte) []byte {
 // name and collapsed across concurrent queries (singleflight): the first caller
 // probes, later callers either join the in-flight probe or read the cached
 // verdict. It performs network I/O only in the leader.
-func (d *DNSForwarder) probeAEvidence(question dnsmessage.Question) dnsProbeOutcome {
+//
+// probeDeadline is the caller's OWN absolute optional-work deadline. Each waiter
+// waits only until its own deadline, so one caller giving up can never cancel
+// the leader's probe or rob another caller of its result.
+func (d *DNSForwarder) probeAEvidence(question dnsmessage.Question, preferredServer string, probeDeadline time.Time) dnsProbeOutcome {
 	// Defense in depth at the probe/cache boundary: only an IN-class AAAA
 	// question may reach the network or the cache (the guest-query parser
 	// already rejects everything else).
@@ -736,18 +762,19 @@ func (d *DNSForwarder) probeAEvidence(question dnsmessage.Question) dnsProbeOutc
 	}
 	if call, ok := d.rewriteInflight[key]; ok {
 		d.rewriteMu.Unlock()
-		select {
-		case <-call.done:
-			return call.outcome
-		case <-d.stopCh:
-			return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "forwarder closed while waiting for the A probe"}
-		}
+		return d.waitForInFlightProbe(call, probeDeadline)
+	}
+	// Elect a leader only when this caller's optional-work window is still
+	// open; an expired window must not start new network work.
+	if !time.Now().Before(probeDeadline) {
+		d.rewriteMu.Unlock()
+		return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "A probe deadline exhausted before the probe could start"}
 	}
 	call := &dnsProbeCall{done: make(chan struct{})}
 	d.rewriteInflight[key] = call
 	d.rewriteMu.Unlock()
 
-	outcome := d.runAProbe(question)
+	outcome := d.runAProbe(question, preferredServer, probeDeadline)
 
 	d.rewriteMu.Lock()
 	if outcome.evidence != dnsProbeUnknown && outcome.ttl > 0 {
@@ -764,6 +791,28 @@ func (d *DNSForwarder) probeAEvidence(question dnsmessage.Question) dnsProbeOutc
 	d.rewriteMu.Unlock()
 
 	return outcome
+}
+
+// waitForInFlightProbe waits for a probe elected by another caller, but only
+// until this caller's own optional-work deadline. Expiring here returns
+// UNKNOWN without cancelling the leader (other callers may still need its
+// evidence) and without touching the cache: only the leader publishes decisive
+// evidence, so an abandoned wait can never become negative cache evidence.
+func (d *DNSForwarder) waitForInFlightProbe(call *dnsProbeCall, deadline time.Time) dnsProbeOutcome {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "A probe deadline exhausted while waiting for the in-flight A probe"}
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-call.done:
+		return call.outcome
+	case <-d.stopCh:
+		return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "forwarder closed while waiting for the A probe"}
+	case <-timer.C:
+		return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "A probe deadline exhausted while waiting for the in-flight A probe"}
+	}
 }
 
 // storeRewriteEntryLocked memoizes a decisive outcome for key, keeping the
@@ -815,12 +864,15 @@ func (d *DNSForwarder) evictOldestRewriteLocked(count int) {
 
 // runAProbe performs the actual A-existence probe against the upstream list,
 // within ONE absolute deadline so a black-holed resolver cannot multiply the
-// wait, and stopping early when the forwarder closes. Only a TRANSPORT error
-// falls through to the next resolver, mirroring the relay path in forward();
-// the first received response is FINAL — it is classified and returned, so a
-// malformed or mismatched response can never be rescued into positive evidence
-// by a later resolver.
-func (d *DNSForwarder) runAProbe(question dnsmessage.Question) dnsProbeOutcome {
+// wait, and stopping early when the forwarder closes. The resolver that supplied
+// the relayed AAAA answer is probed first, then the remaining configured
+// resolvers in their configured order (the list is never mutated). Only a
+// TRANSPORT error falls through to the next resolver, mirroring the relay path
+// in forward(); the first received response is FINAL — it is classified and
+// returned, so a malformed or mismatched response can never be rescued into
+// positive evidence by a later resolver. Reaching the deadline returns UNKNOWN
+// immediately: there is no fresh budget and no retry.
+func (d *DNSForwarder) runAProbe(question dnsmessage.Question, preferredServer string, deadline time.Time) dnsProbeOutcome {
 	probeID := uint16(d.probeSeq.Add(1))
 	expected := dnsmessage.Question{Name: question.Name, Type: dnsmessage.TypeA, Class: question.Class}
 	query, err := (&dnsmessage.Message{
@@ -831,9 +883,18 @@ func (d *DNSForwarder) runAProbe(question dnsmessage.Question) dnsProbeOutcome {
 		return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "cannot pack A probe query"}
 	}
 
-	deadline := time.Now().Add(d.probeBudgetValue())
-	reason := "no upstream nameserver configured"
+	servers := make([]string, 0, len(d.dnsServers)+1)
+	if preferredServer != "" {
+		servers = append(servers, preferredServer)
+	}
 	for _, server := range d.dnsServers {
+		if server != preferredServer {
+			servers = append(servers, server)
+		}
+	}
+
+	reason := "no upstream nameserver configured"
+	for _, server := range servers {
 		if d.isStopping() {
 			return dnsProbeOutcome{evidence: dnsProbeUnknown, reason: "forwarder closed"}
 		}
@@ -857,6 +918,24 @@ func (d *DNSForwarder) probeBudgetValue() time.Duration {
 		return d.probeBudget
 	}
 	return dnsProbeBudget
+}
+
+// optionalProbeDeadline computes the absolute deadline for optional
+// IPv4-preference work on a relay whose own bound is totalDeadline. The
+// allowance is the smaller of the fixed probe ceiling and the relay budget still
+// available after reserving delivery headroom. A relay that has already used
+// that headroom gets a deadline in the past, so it relays verbatim with no probe
+// and no fresh budget.
+func (d *DNSForwarder) optionalProbeDeadline(totalDeadline time.Time) time.Time {
+	now := time.Now()
+	allowance := d.probeBudgetValue()
+	if headroom := totalDeadline.Sub(now) - dnsRewriteDeliveryHeadroom; headroom < allowance {
+		allowance = headroom
+	}
+	if allowance <= 0 {
+		return now
+	}
+	return now.Add(allowance)
 }
 
 // synthesizeNODATA builds the unsigned NODATA answer for an eligible AAAA

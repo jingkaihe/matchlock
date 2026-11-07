@@ -346,10 +346,13 @@ func (d *DNSForwarder) worker() {
 	}
 }
 
-// dnsExchangeResult is one resolver's outcome in the hedged relay race.
+// dnsExchangeResult is one resolver's outcome in the hedged relay race. server
+// names the resolver that produced the result, so the optional A-existence probe
+// can start with the resolver that actually answered.
 type dnsExchangeResult struct {
-	resp []byte
-	err  error
+	resp   []byte
+	server string
+	err    error
 }
 
 // forward relays one guest query through the configured resolver list.
@@ -430,7 +433,7 @@ func (d *DNSForwarder) forward(req dnsRequest) {
 	}
 	armTimer()
 
-	var lastFailure []byte
+	var lastFailure *dnsExchangeResult
 	for inFlight > 0 || launched < serverCount {
 		select {
 		case <-d.stopCh:
@@ -450,7 +453,8 @@ func (d *DNSForwarder) forward(req dnsRequest) {
 					// The upstream declined to answer. Remember it for the
 					// exhausted case and consult the next configured resolver
 					// immediately instead of waiting for its boundary.
-					lastFailure = result.resp
+					failure := result
+					lastFailure = &failure
 					if launched < serverCount {
 						launchNext()
 						armTimer()
@@ -461,8 +465,10 @@ func (d *DNSForwarder) forward(req dnsRequest) {
 				// The answer is written back on the socket the query arrived
 				// on: verbatim by default, or through the ipv4-preferring
 				// AAAA rewrite when that mode is active (every failure inside
-				// the rewrite relays the upstream bytes verbatim).
-				_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, result.resp), req.clientAddr)
+				// the rewrite relays the upstream bytes verbatim). The rewrite
+				// gets the winning resolver and an absolute optional-work
+				// deadline derived from the relay's own total budget.
+				_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, result.resp, result.server, d.optionalProbeDeadline(totalDeadline)), req.clientAddr)
 				return
 			}
 
@@ -476,7 +482,7 @@ func (d *DNSForwarder) forward(req dnsRequest) {
 	}
 
 	if lastFailure != nil {
-		_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, lastFailure), req.clientAddr)
+		_, _ = req.conn.WriteToUDP(d.maybeRewriteAAAA(req.query, lastFailure.resp, lastFailure.server, d.optionalProbeDeadline(totalDeadline)), req.clientAddr)
 		return
 	}
 	// Every upstream server failed on transport: there is no response to
@@ -491,7 +497,7 @@ func (d *DNSForwarder) forward(req dnsRequest) {
 func (d *DNSForwarder) exchangeHedged(ctx context.Context, query []byte, server string, deadline time.Time, results chan<- dnsExchangeResult) {
 	resp, err := d.exchangeUntilContext(ctx, query, server, deadline)
 	select {
-	case results <- dnsExchangeResult{resp: resp, err: err}:
+	case results <- dnsExchangeResult{resp: resp, server: server, err: err}:
 	case <-ctx.Done():
 	}
 }

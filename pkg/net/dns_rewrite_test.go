@@ -431,8 +431,14 @@ func TestDNSRewriteProbeBudgetIsBoundedAndNotMultiplied(t *testing.T) {
 	assert.Equal(t, 1, first.aQueryCount(), "the first resolver must be probed")
 	assert.Equal(t, 0, second.aQueryCount(), "the budget must not be re-spent on the second resolver")
 
-	// The production budget must stay within the mandated bound.
-	assert.LessOrEqual(t, dnsProbeBudget, 3*time.Second, "production probe budget must be <= 3s")
+	// The production probe budget must stay at the fixed rewrite delay ceiling,
+	// and the delivery headroom must not exceed the relay budget it protects.
+	assert.Equal(t, dnsRewriteProbeCeiling, dnsProbeBudget,
+		"the production probe default must be the fixed rewrite delay ceiling")
+	assert.LessOrEqual(t, dnsRewriteProbeCeiling, time.Second,
+		"the optional rewrite delay ceiling must stay small")
+	assert.Positive(t, dnsRewriteDeliveryHeadroom,
+		"optional preference work needs delivery headroom inside the relay budget")
 }
 
 // TestDNSRewriteCachePositiveRespectedAndExpired proves a positive verdict is
@@ -848,20 +854,21 @@ func TestDNSRewriteSingleflightCoalescesConcurrentProbes(t *testing.T) {
 	d := newInternalRWForwarder(t, []string{stub.addr()}, dnsForwarderSettings{mode: dnsForwardModeIPv4Prefer})
 
 	q := dnsmessage.Question{Name: dnsmessage.MustNewName("sf.example."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET}
+	probeDeadline := time.Now().Add(5 * time.Second)
 	results := make([]dnsProbeOutcome, 2)
 	followerStarted := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		results[0] = d.probeAEvidence(q)
+		results[0] = d.probeAEvidence(q, stub.addr(), probeDeadline)
 	}()
 	waitFor(t, aSeen, "the first A probe to reach the upstream")
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		close(followerStarted)
-		results[1] = d.probeAEvidence(q)
+		results[1] = d.probeAEvidence(q, stub.addr(), probeDeadline)
 	}()
 	<-followerStarted
 	// The leader cannot complete until releaseProbe, so this sleep only lets
