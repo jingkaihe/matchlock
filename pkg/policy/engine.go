@@ -175,7 +175,7 @@ func (e *Engine) IsHostAllowed(host string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	host = strings.Split(host, ":")[0]
+	host = normalizeHost(host)
 
 	if e.config.BlockPrivateIPs {
 		if isPrivateIP(host) {
@@ -200,7 +200,7 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	host = strings.Split(host, ":")[0]
+	host = normalizeHost(host)
 
 	if err := e.applyBeforeNetworkRules(req, host); err != nil {
 		return nil, err
@@ -223,7 +223,7 @@ func (e *Engine) OnResponse(resp *http.Response, req *http.Request, host string)
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	host = strings.Split(host, ":")[0]
+	host = normalizeHost(host)
 	return e.applyAfterNetworkRules(resp, req, host)
 }
 
@@ -391,14 +391,30 @@ func matchWildcard(pattern, str string) bool {
 	return true
 }
 
+// normalizeHost strips an optional port and brackets from host, returning
+// the bare hostname or IP literal. Bare IPv6 literals contain colons, so a
+// naive split on ":" would mangle them (e.g. "::1" -> "").
+func normalizeHost(host string) string {
+	host = strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
 func isPrivateIP(host string) bool {
-	ip := net.ParseIP(host)
-	if ip == nil {
-		ips, err := net.LookupIP(host)
-		if err != nil || len(ips) == 0 {
+	ips := []net.IP{}
+	if ip := net.ParseIP(host); ip != nil {
+		ips = append(ips, ip)
+	} else {
+		resolved, err := net.LookupIP(host)
+		if err != nil || len(resolved) == 0 {
 			return false
 		}
-		ip = ips[0]
+		ips = resolved
 	}
 
 	privateRanges := []string{
@@ -414,8 +430,13 @@ func isPrivateIP(host string) bool {
 
 	for _, cidr := range privateRanges {
 		_, network, _ := net.ParseCIDR(cidr)
-		if network.Contains(ip) {
-			return true
+		for _, ip := range ips {
+			if ip4 := ip.To4(); ip4 != nil {
+				ip = ip4
+			}
+			if network.Contains(ip) {
+				return true
+			}
 		}
 	}
 

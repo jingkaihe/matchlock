@@ -76,6 +76,14 @@ func TestEngine_IsHostAllowed_BlockPrivateIPs(t *testing.T) {
 		{"172.16.0.1", false},
 		{"127.0.0.1", false},
 		{"8.8.8.8", true},
+		{"::1", false},
+		{"[::1]:443", false},
+		{"fd00::1", false},
+		{"[fd00::1]:8443", false},
+		{"fe80::1", false},
+		{"::ffff:10.0.0.1", false},
+		{"2001:4860:4860::8888", true},
+		{"[2001:4860:4860::8888]:443", true},
 	}
 
 	for _, tt := range tests {
