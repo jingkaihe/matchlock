@@ -13,6 +13,7 @@ var (
 	ErrTUNOpen           = errors.New("open TUN device")
 	ErrTUNSETIFF         = errors.New("TUNSETIFF")
 	ErrTUNSETPERSIST     = errors.New("TUNSETPERSIST")
+	ErrTUNSETOWNER       = errors.New("TUNSETOWNER")
 	ErrTUNSETPERSISTOff  = errors.New("TUNSETPERSIST(0)")
 	ErrInterfaceNotFound = errors.New("interface not found")
 	ErrInvalidCIDR       = errors.New("invalid CIDR")
