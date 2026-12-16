@@ -16,6 +16,7 @@ const (
 	tunDevice     = "/dev/net/tun"
 	ifnameLen     = 16
 	TUNSETPERSIST = 0x400454cb
+	TUNSETOWNER   = 0x400454cc
 )
 
 type ifreq struct {
@@ -39,6 +40,18 @@ func CreateTAP(name string) (int, error) {
 	if errno != 0 {
 		syscall.Close(fd)
 		return 0, errx.Wrap(ErrTUNSETIFF, errno)
+	}
+
+	// Give the device an owner before making it persistent. Since Linux
+	// commit ffdf678 (CVE-2026-99281), attaching to an ownerless TAP needs
+	// CAP_NET_ADMIN, which the Firecracker process does not have. Owning the
+	// device by our effective UID lets Firecracker, running as the same
+	// user, attach to it, and keeps every other user out.
+	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		uintptr(TUNSETOWNER), uintptr(os.Geteuid()))
+	if errno != 0 {
+		syscall.Close(fd)
+		return 0, errx.Wrap(ErrTUNSETOWNER, errno)
 	}
 
 	// Make the TAP device persistent so it survives FD close
