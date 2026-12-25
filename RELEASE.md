@@ -1,5 +1,9 @@
 # Release Notes
 
+## 0.3.2
+
+* Fixed Linux sandbox startup on kernels with the CVE-2026-99281 fix (`7.3.2+` and stable backports) by setting the TAP device owner so Firecracker can attach without `CAP_NET_ADMIN`, contributed by [@firyx](https://github.com/firyx) in [#124](https://github.com/jingkaihe/matchlock/pull/124).
+
 ## 0.3.1
 
 * Updated Go dependencies to resolve security advisories: `go-containerregistry` `v0.22.1` brings patched `docker/cli` and `klauspost/compress` and drops the unmaintained `docker/distribution`, and `golang.org/x/net` is now `v0.62.0`.
