@@ -16,6 +16,7 @@ const (
 	tunDevice     = "/dev/net/tun"
 	ifnameLen     = 16
 	TUNSETPERSIST = 0x400454cb
+	TUNSETOWNER   = 0x400454cc
 )
 
 type ifreq struct {
@@ -39,6 +40,14 @@ func CreateTAP(name string) (int, error) {
 	if errno != 0 {
 		syscall.Close(fd)
 		return 0, errx.Wrap(ErrTUNSETIFF, errno)
+	}
+
+	// Own the TAP so Firecracker can attach without CAP_NET_ADMIN (CVE-2026-99281).
+	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		uintptr(TUNSETOWNER), uintptr(os.Geteuid()))
+	if errno != 0 {
+		syscall.Close(fd)
+		return 0, errx.Wrap(ErrTUNSETOWNER, errno)
 	}
 
 	// Make the TAP device persistent so it survives FD close
