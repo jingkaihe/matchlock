@@ -42,11 +42,7 @@ func CreateTAP(name string) (int, error) {
 		return 0, errx.Wrap(ErrTUNSETIFF, errno)
 	}
 
-	// Give the device an owner before making it persistent. Since Linux
-	// commit ffdf678 (CVE-2026-99281), attaching to an ownerless TAP needs
-	// CAP_NET_ADMIN, which the Firecracker process does not have. Owning the
-	// device by our effective UID lets Firecracker, running as the same
-	// user, attach to it, and keeps every other user out.
+	// Own the TAP so Firecracker can attach without CAP_NET_ADMIN (CVE-2026-99281).
 	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
 		uintptr(TUNSETOWNER), uintptr(os.Geteuid()))
 	if errno != 0 {
